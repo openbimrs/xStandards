@@ -15,6 +15,8 @@
 //! view interprets are listed by name: a caller can tell "the plan says
 //! nothing" from "the plan says something else".
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::document::text_of;
 use crate::gml::{Location, same_srs};
 use crate::xml::{Element, GML};
@@ -314,6 +316,16 @@ pub struct LinkedPlan {
     /// The section, by `gml:id`, where only that section of this plan is
     /// concerned.
     pub section: Option<String>,
+    /// The date of the change.
+    pub date: Option<String>,
+    /// The reference to the other plan, as the file writes it: a file names
+    /// the plan or refers to it.
+    pub reference: Option<String>,
+    /// The number of the section of the other plan, where only that is
+    /// concerned.
+    pub other_section: Option<String>,
+    /// The reference to that section, as the file writes it.
+    pub other_section_reference: Option<String>,
 }
 
 /// A municipality a plan is for.
@@ -1034,6 +1046,86 @@ fn baunvo(f: &Feature) -> Option<LegalBasis> {
     (name.is_some() || date.is_some()).then_some(LegalBasis { name, date })
 }
 
+/// Whether two statements can mean one edition: by their dates where both
+/// have one, otherwise by their names.
+fn agree(a: &LegalBasis, b: &LegalBasis) -> bool {
+    match (&a.date, &b.date, &a.name, &b.name) {
+        (Some(a), Some(b), ..) | (_, _, Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The edition for the whole of a plan, and why there is none or a doubt.
+fn edition(
+    plan: Option<LegalBasis>,
+    sections: &[Option<LegalBasis>],
+) -> (Option<LegalBasis>, Option<&'static str>) {
+    let named: Vec<&LegalBasis> = plan.iter().chain(sections.iter().flatten()).collect();
+    let differ = named
+        .iter()
+        .enumerate()
+        .any(|(i, a)| named[..i].iter().any(|b| !agree(a, b)));
+    let issue = differ.then_some("the plan and its sections name different editions");
+    if plan.is_some() {
+        return (plan, issue);
+    }
+    if issue.is_none() && !named.is_empty() && named.len() < sections.len() {
+        return (None, Some("only some sections of the plan name an edition"));
+    }
+    let best = named.iter().find(|b| b.date.is_some()).or(named.first());
+    (best.filter(|_| !differ).map(|b| (*b).clone()), issue)
+}
+
+const HANDLED_OF_LINK: &[&str] = &[
+    "planName",
+    "nummer",
+    "aenderungsArt",
+    "rechtscharakter",
+    "aenderungsdatum",
+    "aenderungsDatum",
+    "bereichNummer",
+    "verbundenerPlan",
+    "verbundenerPlanBereich",
+];
+
+/// The sections of plans by their own identifier and by that of the plan.
+#[derive(Default)]
+struct Sections<'a> {
+    by_id: BTreeMap<&'a str, &'a Feature>,
+    by_plan: BTreeMap<&'a str, Vec<&'a Feature>>,
+}
+
+impl<'a> Sections<'a> {
+    fn of(d: &'a Document) -> Self {
+        let mut out = Self::default();
+        for s in d.features.iter().filter(|f| f.class() == "BP_Bereich") {
+            if let Some(id) = s.id() {
+                out.by_id.insert(id, s);
+            }
+            for plan in s.references("gehoertZuPlan") {
+                out.by_plan.entry(plan).or_default().push(s);
+            }
+        }
+        out
+    }
+
+    /// Those of one plan, whichever side states that they belong together.
+    fn of_plan(&self, plan: &'a Feature) -> Vec<&'a Feature> {
+        let mut seen = BTreeSet::new();
+        plan.references("bereich")
+            .filter_map(|id| self.by_id.get(id).copied())
+            .chain(
+                plan.id()
+                    .and_then(|id| self.by_plan.get(id))
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .filter(|s| seen.insert(std::ptr::from_ref(*s)))
+            .collect()
+    }
+}
+
 /// The legal character of a feature. Before 6.0 every family of plans had a
 /// list of its own, in which the same number means different things: 1000 is
 /// a stipulation in a zoning plan, a representation in a land-use plan and an
@@ -1057,61 +1149,61 @@ impl Document {
     /// The zoning plans in the document.
     #[must_use]
     pub fn plans(&self) -> Vec<Plan> {
+        let sections = Sections::of(self);
         self.features
             .iter()
             .filter(|f| f.class() == "BP_Plan")
-            .map(|f| self.plan(f))
+            .map(|f| self.plan(f, &sections.of_plan(f)))
             .collect()
     }
 
-    /// The sections of a plan, whichever side states that they belong
-    /// together.
-    fn sections<'a>(&'a self, plan: &'a Feature) -> impl Iterator<Item = &'a Feature> {
-        self.features.iter().filter(move |s| {
-            s.class() == "BP_Bereich"
-                && (plan.references("bereich").any(|r| Some(r) == s.id())
-                    || s.references("gehoertZuPlan").any(|r| Some(r) == plan.id()))
-        })
-    }
-
-    fn plan(&self, f: &Feature) -> Plan {
+    fn plan(&self, f: &Feature, sections: &[&Feature]) -> Plan {
         let e = &f.element;
         let mut issues = Vec::new();
         let mut r = Reading {
             version: self.version,
             issues: &mut issues,
         };
-        let sections: Vec<&Feature> = self.sections(f).collect();
-        let linked = |names: &[&str]| -> Vec<LinkedPlan> {
-            std::iter::once(f)
-                .chain(sections.iter().copied())
-                .flat_map(|of| of.element.children().map(move |p| (of, p)))
-                .filter(|(_, p)| names.contains(&p.name.local.as_str()))
-                .filter_map(|(of, p)| Some((of, p.children().next()?)))
-                .map(|(of, l)| LinkedPlan {
-                    name: text_of(l, "planName"),
-                    number: text_of(l, "nummer"),
-                    change: text_of(l, "aenderungsArt")
-                        .or_else(|| text_of(l, "rechtscharakter"))
-                        .map(|c| List::Change.code(c, self.version)),
-                    section: of.id().filter(|_| !std::ptr::eq(of, f)).map(str::to_owned),
-                })
-                .collect()
-        };
-        let mut editions: Vec<LegalBasis> = std::iter::once(f)
-            .chain(sections.iter().copied())
-            .filter_map(baunvo)
-            .collect();
-        editions.dedup();
-        if editions.len() > 1 {
-            r.issue(
-                "versionBauNVO",
-                "the plan and its sections name different editions".to_owned(),
-            );
-        }
-        // That of the plan itself is the first; sections that differ give none.
-        let baunvo = baunvo(f).or_else(|| (editions.len() == 1).then(|| editions.remove(0)));
         let mut uninterpreted = unread(e, "", |n| HANDLED_OF_PLAN.contains(&n));
+        let mut linked = |names: &[&str]| -> Vec<LinkedPlan> {
+            let mut out = Vec::new();
+            for of in std::iter::once(&f).chain(sections) {
+                let links = of.element.children();
+                for p in links.filter(|p| names.contains(&p.name.local.as_str()) && !p.is_nil()) {
+                    // The link itself, or a property that refers right away.
+                    let l = p.children().next().unwrap_or(p);
+                    let refers = |n: &str| l.child(n).and_then(Element::href).map(str::to_owned);
+                    let path = format!("{}/", p.name.local);
+                    uninterpreted.extend(unread(l, &path, |n| HANDLED_OF_LINK.contains(&n)));
+                    out.push(LinkedPlan {
+                        name: text_of(l, "planName"),
+                        number: text_of(l, "nummer"),
+                        change: text_of(l, "aenderungsArt")
+                            .or_else(|| text_of(l, "rechtscharakter"))
+                            .map(|c| List::Change.code(c, self.version)),
+                        section: of.id().filter(|_| !std::ptr::eq(*of, f)).map(str::to_owned),
+                        date: text_of(l, "aenderungsdatum")
+                            .or_else(|| text_of(l, "aenderungsDatum")),
+                        reference: refers("verbundenerPlan")
+                            .or_else(|| p.href().map(str::to_owned)),
+                        other_section: text_of(l, "bereichNummer"),
+                        other_section_reference: refers("verbundenerPlanBereich"),
+                    });
+                }
+            }
+            out
+        };
+        let changes = linked(&["aendert", "aendertPlan", "aendertPlanBereich"]);
+        let changed_by = linked(&[
+            "wurdeGeaendertVon",
+            "wurdeGeaendertVonPlan",
+            "wurdeGeaendertVonPlanBereich",
+        ]);
+        let of_sections: Vec<_> = sections.iter().map(|s| baunvo(s)).collect();
+        let (baunvo, doubt) = edition(baunvo(f), &of_sections);
+        if let Some(doubt) = doubt {
+            r.issue("versionBauNVO", doubt.to_owned());
+        }
         uninterpreted.sort_unstable();
         uninterpreted.dedup();
         Plan {
@@ -1143,12 +1235,8 @@ impl Document {
                 .child("bezugshoehe")
                 .and_then(|h| r.value(h, Some(Unit::Metre), Kind::Level)),
             height_system: f.text("hoehenbezug"),
-            changes: linked(&["aendert", "aendertPlan", "aendertPlanBereich"]),
-            changed_by: linked(&[
-                "wurdeGeaendertVon",
-                "wurdeGeaendertVonPlan",
-                "wurdeGeaendertVonPlanBereich",
-            ]),
+            changes,
+            changed_by,
             sections: r.local(e, "bereich"),
             texts: r.local(e, "texte"),
             references: e

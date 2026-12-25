@@ -507,6 +507,12 @@ fn a_plan_says_what_its_sections_say() {
     assert_eq!(p.issues, []);
     let p = plan(Version::V5_4, "", &old, &new);
     assert_eq!((date(&p), p.issues.len()), (None, 1));
+    // One section says nothing: what holds there is not known.
+    let p = plan(Version::V5_0, "", &old, "");
+    assert_eq!((date(&p), p.issues.len()), (None, 1));
+    let words = "<versionBauNVOText>von 1990</versionBauNVOText>";
+    let p = plan(Version::V5_4, &format!("{words}{new}"), &new, words);
+    assert_eq!(p.issues, []);
     let p = plan(Version::V5_4, &new, &old, "");
     assert_eq!(
         (date(&p).as_deref(), p.issues.len()),
@@ -527,6 +533,47 @@ fn a_plan_says_what_its_sections_say() {
     assert_eq!(p.height_system.as_deref(), Some("NN"));
     assert_eq!(p.ordinance.as_deref(), Some("2019-09-02"));
     assert_eq!(p.uninterpreted, ["veraenderungssperre"]);
+}
+
+#[test]
+fn a_linked_plan_is_named_or_referred_to() {
+    let d = read(
+        Version::V6_1,
+        "<BP_Plan gml:id='p'><wurdeGeaendertVonPlan><XP_VerbundenerPlan><aenderungsArt>1000</aenderungsArt>\
+         <aenderungsdatum>2024-01-01</aenderungsdatum><verbundenerPlan xlink:href='#q'/><neu>1</neu></XP_VerbundenerPlan></wurdeGeaendertVonPlan>\
+         <wurdeGeaendertVonPlanBereich><XP_VerbundenerPlanBereich><planName>B</planName><bereichNummer>2</bereichNummer>\
+         <verbundenerPlanBereich xlink:href='#s'/></XP_VerbundenerPlanBereich></wurdeGeaendertVonPlanBereich></BP_Plan>",
+    );
+    let p = d.plans().remove(0);
+    let [a, b] = &p.changed_by[..] else { panic!() };
+    assert_eq!(
+        (a.reference.as_deref(), a.date.as_deref()),
+        (Some("#q"), Some("2024-01-01"))
+    );
+    assert_eq!(
+        (
+            b.other_section.as_deref(),
+            b.other_section_reference.as_deref()
+        ),
+        (Some("2"), Some("#s"))
+    );
+    assert_eq!(p.uninterpreted, ["wurdeGeaendertVonPlan/neu"]);
+}
+
+#[test]
+fn many_plans_are_read_in_linear_time() {
+    let text: Vec<String> = (0..20_000)
+        .map(|i| {
+            format!(
+                "<BP_Plan gml:id='p{i}'><bereich xlink:href='#b{i}'/></BP_Plan>---\
+                 <BP_Bereich gml:id='b{i}'><gehoertZuPlan xlink:href='#p{i}'/></BP_Bereich>"
+            )
+        })
+        .collect();
+    let d = Document::read(document(Version::V6_1, &text.join("---")).as_bytes()).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(d.plans().len(), 20_000);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]

@@ -195,10 +195,11 @@ fn segment(e: &Element, dim: usize) -> Result<Segment> {
     match e.name.local.as_str() {
         "LineStringSegment" | "LineString" | "LinearRing" if n >= 2 => Ok(Segment::Line(p)),
         "Arc" | "ArcString" if n == 3 || (n > 3 && n % 2 == 1 && e.name.local == "ArcString") => {
-            if p.windows(3).step_by(2).any(|w| w[0].distance(w[2]) == 0.0) {
-                return Err("an arc that ends where it starts".to_owned());
+            let arc = Segment::Arc(p);
+            if comes_back(&arc) {
+                return Err(COMES_BACK.to_owned());
             }
-            Ok(Segment::Arc(p))
+            Ok(arc)
         }
         "Circle" if n == 3 => {
             if Arc::through(p[0], p[1], p[2], true).is_none() {
@@ -251,6 +252,12 @@ fn member(e: &Element) -> Result<&Element> {
     })
 }
 
+const COMES_BACK: &str = "an arc that ends where it starts";
+
+fn comes_back(s: &Segment) -> bool {
+    matches!(s, Segment::Arc(p) if p.windows(3).step_by(2).any(|w| w[0].distance(w[2]) == 0.0))
+}
+
 fn ring(e: &Element, dim: usize) -> Result<Curve> {
     let mut c = curve(member(e)?, dim)?;
     if !c.is_closed(CLOSED) {
@@ -262,6 +269,10 @@ fn ring(e: &Element, dim: usize) -> Result<Curve> {
         && let Some(last) = p.last_mut()
     {
         *last = first;
+    }
+    // A circle written as one arc is lost when its ends become one.
+    if c.segments.iter().any(comes_back) {
+        return Err(COMES_BACK.to_owned());
     }
     Ok(c)
 }
@@ -323,10 +334,29 @@ impl Geometry {
     ///
     /// Says what is malformed, or outside the profile.
     pub fn from_element(e: &Element) -> Result<Self> {
+        Self::within(e, None)
+    }
+
+    /// The same, in a document that states a reference system for all.
+    pub(crate) fn within(e: &Element, document: Option<String>) -> Result<Self> {
         if !is_gml(e) {
             return Err(format!("{} is not a GML geometry", e.name.local));
         }
-        let dim = dimension_of(e)?.unwrap_or(2);
+        let mut names = Vec::new();
+        srs_within(e, &mut names);
+        if let Some(other) = names.iter().find(|n| !same_srs(n, &names[0])) {
+            return Err(format!(
+                "parts in different reference systems, {} and {other}",
+                names[0]
+            ));
+        }
+        let srs = names.into_iter().next().or(document);
+        // Without a statement the reference system says how many there are.
+        let dim = match dimension_of(e)? {
+            Some(dim) => dim,
+            None if srs.as_deref().is_some_and(is_compound) => 3,
+            None => 2,
+        };
         let shape = match e.name.local.as_str() {
             "Point" => Shape::Points(points(e, dim)?),
             "MultiPoint" => {
@@ -347,18 +377,7 @@ impl Geometry {
             }
             _ => Shape::Curves(vec![curve(e, dim)?]),
         };
-        let mut names = Vec::new();
-        srs_within(e, &mut names);
-        if let Some(other) = names.iter().find(|n| !same_srs(n, &names[0])) {
-            return Err(format!(
-                "parts in different reference systems, {} and {other}",
-                names[0]
-            ));
-        }
-        Ok(Self {
-            srs: names.into_iter().next(),
-            shape,
-        })
+        Ok(Self { srs, shape })
     }
 
     /// The EPSG code of the reference system, from any of the notations the
@@ -455,6 +474,13 @@ fn epsg(name: &str) -> Option<u32> {
         name.split('+').next()?
     };
     plane.rsplit([':', '/', '#']).next()?.parse().ok()
+}
+
+/// Whether a name joins a plane system and one of heights.
+fn is_compound(name: &str) -> bool {
+    ["crs-compound?", "crs,", "+", "*"]
+        .iter()
+        .any(|mark| name.contains(mark))
 }
 
 /// Whether two names mean one reference system, as far as this crate knows
@@ -930,6 +956,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_system_with_heights_has_three_coordinates() {
+        for name in ["EPSG:25832+7837", "urn:adv:crs:ETRS89_UTM32*DE_DHHN2016_NH"] {
+            let line = |dimension: &str, list: &str| {
+                geometry(&format!(
+                    "<LineString srsName='{name}'{dimension}><posList>{list}</posList></LineString>"
+                ))
+            };
+            let g = line("", "0 0 45 100 0 45").unwrap();
+            assert_eq!(g.locate(50.0, 0.0, 0.002), Location::Boundary);
+            assert_eq!(g.epsg(), Some(25832));
+            assert!(line("", "0 0 100 0").is_err());
+            assert!(line(" srsDimension='2'", "0 0 100 0").is_ok());
+        }
+    }
+
+    #[test]
     fn the_reference_system_may_stand_on_a_part() {
         let g = geometry(&format!("<MultiSurface><surfaceMember><Polygon srsName='EPSG:25833'><exterior>{SQUARE}</exterior></Polygon></surfaceMember></MultiSurface>")).unwrap();
         assert_eq!(g.epsg(), Some(25833));
@@ -1034,6 +1076,10 @@ mod tests {
             &area("<Circle><posList>10 0 -10 0 10 0</posList></Circle>"),
             &area("<Circle><posList>10 0 0 0 -10 0</posList></Circle>"),
             &area("<Arc><posList>10 0 0 10 10 0</posList></Arc>"),
+            &area("<Arc><posList>500010 5600000 499990 5600000 500010 5600000.001</posList></Arc>"),
+            &area(
+                "<ArcString><posList>500010 5600000 499990 5600000 500010 5599999.999</posList></ArcString>",
+            ),
             &format!(
                 "<MultiSurface srsName='EPSG:25832'><surfaceMember><Polygon srsName='EPSG:25833'><exterior>{SQUARE}</exterior></Polygon></surfaceMember></MultiSurface>"
             ),

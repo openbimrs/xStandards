@@ -376,11 +376,7 @@ impl Document {
         let Some(e) = feature.geometry_element() else {
             return feature.unread_geometry().map_or(Ok(None), Err);
         };
-        let mut g = Geometry::from_element(e)?;
-        if g.srs.is_none() {
-            g.srs = self.srs();
-        }
-        Ok(Some(g))
+        Geometry::within(e, self.srs()).map(Some)
     }
 
     /// References to what the document does not contain, as (`gml:id` of the

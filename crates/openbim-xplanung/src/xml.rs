@@ -34,8 +34,8 @@ pub struct Limits {
     pub depth: usize,
     /// Number of elements.
     pub elements: usize,
-    /// Number of attributes of one element, and of namespace prefixes in
-    /// scope.
+    /// Number of attributes of one element, of namespace prefixes in scope,
+    /// and of namespaces.
     pub attributes: usize,
 }
 
@@ -262,6 +262,10 @@ fn open(
             if value.is_empty() && !prefix.is_empty() {
                 return Err(format!("prefix {prefix:?} bound to no namespace"));
             }
+            // Names are compared with each other all the time.
+            if value.len() > 1024 {
+                return Err("a namespace of more than 1024 bytes".to_owned());
+            }
             let ns = scope.intern(&value);
             scope.bindings.push((prefix.to_owned(), ns));
         } else {
@@ -367,7 +371,7 @@ pub(crate) fn parse(bytes: &[u8], limits: Limits) -> Result<Element, Error> {
                     return Err(too_many());
                 }
                 stack.push(open(&mut scope, e, version).map_err(fail)?);
-                if scope.bindings.len() > limits.attributes {
+                if scope.bindings.len().max(scope.known.len()) > limits.attributes {
                     return Err(too_many());
                 }
                 if matches!(event, Event::Empty(_)) {
@@ -668,6 +672,14 @@ mod tests {
                 })
             ));
         }
+        // Written, all of them would stand on the root element.
+        let many: String =
+            (0..300).fold(String::new(), |s, i| s + &format!("<b xmlns='urn:{i}'/>"));
+        assert!(matches!(
+            read(&format!("<a>{many}</a>")),
+            Err(Error::LimitExceeded { .. })
+        ));
+        assert!(read(&format!("<a xmlns='{}'/>", "u".repeat(2000))).is_err());
         assert_eq!(l.with_depth(usize::MAX).depth, 1000);
     }
 
