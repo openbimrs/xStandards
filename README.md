@@ -4,9 +4,9 @@ OpenBIM.rs implementations of the German public-sector **X-standards** for
 planning, building permits, infrastructure, procurement and invoicing, each
 as its own Rust crate with JavaScript (npm) and Python (PyPI) bindings.
 
-**Status: scaffold.** Every crate states which standard it implements and is
-wired for release; reading, writing and validating documents is not
-implemented yet.
+**Status:** XPlanung reads and writes XPlanGML 5.0 to 6.1 and gives typed
+views of zoning plans. The other crates are scaffolds: each states which
+standard it implements and is wired for release.
 
 | Standard | Operator | Rust | Alias ² | npm | PyPI |
 | --- | --- | --- | --- | --- | --- |

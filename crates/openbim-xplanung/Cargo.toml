@@ -14,7 +14,13 @@ keywords = ["openbim", "xplanung", "egovernment", "planning", "gml"]
 categories = ["data-structures", "parser-implementations"]
 include = ["src/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
+[features]
+# `Serialize` for the geometry and the typed views; the bindings use it.
+serde = ["dep:serde"]
+
 [dependencies]
+quick-xml = { version = "0.42", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
 
 [lints]
 workspace = true

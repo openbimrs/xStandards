@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `Document`: read, write, and the views of zoning plans as dicts (#4, #5).
 - Initial scaffold.
 
 [Unreleased]: https://github.com/openbimrs/xStandards/commits/main

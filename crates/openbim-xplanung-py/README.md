@@ -3,13 +3,26 @@
 Exchange standard for spatial and land-use plans (XPlanGML), in Python: bindings for the
 [`openbim-xplanung`](https://crates.io/crates/openbim-xplanung) Rust crate.
 
-**Status: scaffold.** The package states which standard it implements;
-reading, writing and validating XPlanung documents are not implemented yet.
+**Status:** reads and writes XPlanGML 5.0 to 6.1, and gives typed views of
+zoning plans (Bebauungspläne). It does not validate, and it has no typed
+views of land-use, landscape or regional plans; their features are read and
+written with every property all the same.
 
 ```python
-import openbim_xplanung
-print(openbim_xplanung.STANDARD_NAME, openbim_xplanung.__version__)
+from openbim_xplanung import Document
+
+with open("plan.gml", "rb") as f:
+    document = Document.read(f.read())
+print(document.version, document.srs, document.plans())
+
+# What holds at a position, in the reference system of the plan.
+for rule in document.at(345678.0, 5703456.0)["features"]:
+    print(rule["class"], rule["binding"], rule["limits"], rule["uninterpreted"])
 ```
+
+The views are plain dicts and lists. `geometry(id)` has the form of a GeoJSON
+geometry, with coordinates in the reference system of the plan.
+[What to know when relying on the values](https://docs.rs/openbim-xplanung).
 
 ## License
 
