@@ -45,3 +45,11 @@ test("refuses other documents and unknown features", () => {
   assert.throws(() => pkg.Document.read(Buffer.from("<html/>")), /XPlan/);
   assert.throws(() => pkg.Document.read(plan).stipulations("nowhere"), /nowhere/);
 });
+
+test("refuses what is no position or deviation", () => {
+  const d = pkg.Document.read(plan);
+  for (const bad of [[[10, 10]], [10], [undefined, 10], ["10,5", "10"], [10, 10, NaN], [10, 10, -1]]) {
+    assert.throws(() => d.at(...bad), /no position/);
+  }
+  assert.throws(() => d.geometry("a", NaN), /deviation/);
+});

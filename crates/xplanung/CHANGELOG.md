@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
+### Changed
+
+- Re-exports `openbim-xplanung` 0.1.1, which reads and writes documents.
+
+## [0.1.0] - 2026-10-16
+
 ### Added
 
 - Initial scaffold.

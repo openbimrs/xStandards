@@ -25,6 +25,18 @@ Node uses the CommonJS build; bundlers get `@openbim/xplanung/bundler` and
 browsers without a bundler `@openbim/xplanung/web` (call its default `init()`
 first).
 
+What to know when relying on the values:
+
+- `binding` says whether a value is a stipulation or only a note.
+- `issues` lists what could not be read and `uninterpreted` the properties
+  no field covers. Neither is dropped silently: check both.
+- Values are not merged. A building area and the area inside its building
+  lines can both set one; both are returned.
+- `changed_by` names later plans that change this one. They are other files.
+- The texts of a plan are returned as words. They can limit or lift a value.
+
+The fields are described in the [Rust documentation](https://docs.rs/openbim-xplanung).
+
 ## License
 
 MIT

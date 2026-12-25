@@ -119,7 +119,31 @@ fn numbers(text: &str) -> Result<Vec<f64>> {
         .collect()
 }
 
+/// Refuses children other than these: a notation outside the profile must not
+/// lose a vertex or a part of an area without a word.
+fn only(e: &Element, allowed: &[&str]) -> Result<()> {
+    const ABOUT: [&str; 5] = [
+        "metaDataProperty",
+        "description",
+        "descriptionReference",
+        "identifier",
+        "name",
+    ];
+    match e
+        .children()
+        .map(|c| c.name.local.as_str())
+        .find(|c| !allowed.contains(c) && !ABOUT.contains(c))
+    {
+        Some(c) => Err(format!(
+            "{c} in {} is outside the XPlanGML profile",
+            e.name.local
+        )),
+        None => Ok(()),
+    }
+}
+
 fn positions(e: &Element, dimension: usize) -> Result<Vec<Position>> {
+    only(e, &["pos", "posList"])?;
     let mut out = Vec::new();
     for c in e.children() {
         let dim = dimension_of(c)?.unwrap_or(dimension);
@@ -170,9 +194,18 @@ fn segment(e: &Element, dim: usize) -> Result<Segment> {
     let n = p.len();
     match e.name.local.as_str() {
         "LineStringSegment" | "LineString" | "LinearRing" if n >= 2 => Ok(Segment::Line(p)),
-        "Arc" if n == 3 => Ok(Segment::Arc(p)),
-        "ArcString" if n >= 3 && n % 2 == 1 => Ok(Segment::Arc(p)),
-        "Circle" if n == 3 => Ok(Segment::Circle([p[0], p[1], p[2]])),
+        "Arc" | "ArcString" if n == 3 || (n > 3 && n % 2 == 1 && e.name.local == "ArcString") => {
+            if p.windows(3).step_by(2).any(|w| w[0].distance(w[2]) == 0.0) {
+                return Err("an arc that ends where it starts".to_owned());
+            }
+            Ok(Segment::Arc(p))
+        }
+        "Circle" if n == 3 => {
+            if Arc::through(p[0], p[1], p[2], true).is_none() {
+                return Err("a circle through positions in a line".to_owned());
+            }
+            Ok(Segment::Circle([p[0], p[1], p[2]]))
+        }
         "LineStringSegment" | "LineString" | "LinearRing" | "Arc" | "ArcString" | "Circle" => {
             Err(format!("{} with {n} positions", e.name.local))
         }
@@ -186,11 +219,13 @@ fn curve(e: &Element, dim: usize) -> Result<Curve> {
     match e.name.local.as_str() {
         "LineString" | "LinearRing" => segments.push(segment(e, dim)?),
         "Curve" => {
+            only(e, &["segments"])?;
             for s in e.named("segments").flat_map(Element::children) {
                 segments.push(segment(s, dim)?);
             }
         }
         "Ring" | "CompositeCurve" => {
+            only(e, &["curveMember"])?;
             for m in e.named("curveMember") {
                 segments.extend(curve(member(m)?, dim)?.segments);
             }
@@ -199,6 +234,12 @@ fn curve(e: &Element, dim: usize) -> Result<Curve> {
     }
     if segments.is_empty() {
         return Err(format!("{} without segments", e.name.local));
+    }
+    if segments
+        .windows(2)
+        .any(|w| matches!((w[0].ends(), w[1].ends()), (Some((_, a)), Some((b, _))) if a.distance(b) > CLOSED))
+    {
+        return Err(format!("{} whose parts do not connect", e.name.local));
     }
     Ok(Curve { segments })
 }
@@ -211,34 +252,47 @@ fn member(e: &Element) -> Result<&Element> {
 }
 
 fn ring(e: &Element, dim: usize) -> Result<Curve> {
-    let c = curve(member(e)?, dim)?;
-    if c.is_closed(CLOSED) {
-        Ok(c)
-    } else {
-        Err("a ring that is not closed".to_owned())
+    let mut c = curve(member(e)?, dim)?;
+    if !c.is_closed(CLOSED) {
+        return Err("a ring that is not closed".to_owned());
     }
+    // Closed exactly: a gap within the tolerance is none.
+    if let Some((first, _)) = c.ends()
+        && let Some(Segment::Line(p) | Segment::Arc(p)) = c.segments.last_mut()
+        && let Some(last) = p.last_mut()
+    {
+        *last = first;
+    }
+    Ok(c)
 }
 
 fn polygons(e: &Element, dim: usize) -> Result<Vec<Polygon>> {
     let dim = dimension_of(e)?.unwrap_or(dim);
     match e.name.local.as_str() {
-        "Polygon" | "PolygonPatch" => Ok(vec![Polygon {
-            exterior: ring(
-                e.child("exterior")
-                    .ok_or("a polygon without an outer ring")?,
-                dim,
-            )?,
-            interior: e
-                .named("interior")
-                .map(|r| ring(r, dim))
-                .collect::<Result<_>>()?,
-        }]),
-        "Surface" => gather(
-            e.named("patches")
-                .flat_map(Element::children)
-                .map(|p| polygons(p, dim)),
-        ),
+        "Polygon" | "PolygonPatch" => {
+            only(e, &["exterior", "interior"])?;
+            Ok(vec![Polygon {
+                exterior: ring(
+                    e.child("exterior")
+                        .ok_or("a polygon without an outer ring")?,
+                    dim,
+                )?,
+                interior: e
+                    .named("interior")
+                    .map(|r| ring(r, dim))
+                    .collect::<Result<_>>()?,
+            }])
+        }
+        "Surface" => {
+            only(e, &["patches"])?;
+            gather(
+                e.named("patches")
+                    .flat_map(Element::children)
+                    .map(|p| polygons(p, dim)),
+            )
+        }
         "MultiSurface" | "CompositeSurface" => {
+            only(e, &["surfaceMember"])?;
             gather(e.named("surfaceMember").map(|m| polygons(member(m)?, dim)))
         }
         other => Err(format!("{other} is not an area of the XPlanGML profile")),
@@ -275,19 +329,36 @@ impl Geometry {
         let dim = dimension_of(e)?.unwrap_or(2);
         let shape = match e.name.local.as_str() {
             "Point" => Shape::Points(points(e, dim)?),
-            "MultiPoint" => Shape::Points(gather(
-                e.named("pointMember").map(|m| points(member(m)?, dim)),
-            )?),
-            "MultiCurve" => Shape::Curves(gather(
-                e.named("curveMember")
-                    .map(|m| curve(member(m)?, dim).map(|c| vec![c])),
-            )?),
+            "MultiPoint" => {
+                only(e, &["pointMember"])?;
+                Shape::Points(gather(
+                    e.named("pointMember").map(|m| points(member(m)?, dim)),
+                )?)
+            }
+            "MultiCurve" => {
+                only(e, &["curveMember"])?;
+                Shape::Curves(gather(
+                    e.named("curveMember")
+                        .map(|m| curve(member(m)?, dim).map(|c| vec![c])),
+                )?)
+            }
             "Polygon" | "Surface" | "MultiSurface" | "CompositeSurface" => {
                 Shape::Areas(polygons(e, dim)?)
             }
             _ => Shape::Curves(vec![curve(e, dim)?]),
         };
-        Ok(Self { srs: srs(e), shape })
+        let mut names = Vec::new();
+        srs_within(e, &mut names);
+        if let Some(other) = names.iter().find(|n| !same_srs(n, &names[0])) {
+            return Err(format!(
+                "parts in different reference systems, {} and {other}",
+                names[0]
+            ));
+        }
+        Ok(Self {
+            srs: names.into_iter().next(),
+            shape,
+        })
     }
 
     /// The EPSG code of the reference system, from any of the notations the
@@ -301,7 +372,7 @@ impl Geometry {
     /// Area in square units of the reference system; 0 for points and lines.
     #[must_use]
     pub fn area(&self) -> f64 {
-        let ring = |c: &Curve| signed_area(&c.linearize(0.001)).abs();
+        let ring = |c: &Curve| signed_area(c).abs();
         match &self.shape {
             Shape::Areas(a) => a
                 .iter()
@@ -312,13 +383,16 @@ impl Geometry {
     }
 
     /// Where a position lies. For points and lines, whether it is on them.
+    /// Arcs are taken as they are, not as lines. Coordinates and a tolerance
+    /// that are no numbers lie outside everything: check them before.
     #[must_use]
     pub fn locate(&self, x: f64, y: f64, tolerance: f64) -> Location {
         let at = Position { x, y, z: None };
         let near = |c: &Curve| {
-            c.linearize(tolerance.max(1e-4))
-                .windows(2)
-                .any(|w| segment_distance(at, w[0], w[1]) <= tolerance)
+            c.pieces().any(|p| match p {
+                Piece::Line(a, b) => segment_distance(at, a, b) <= tolerance,
+                Piece::Arc(a) => a.distance(at) <= tolerance,
+            })
         };
         match &self.shape {
             Shape::Points(p) if p.iter().any(|p| p.distance(at) <= tolerance) => Location::Boundary,
@@ -372,7 +446,26 @@ fn epsg(name: &str) -> Option<u32> {
     if !name.to_ascii_uppercase().contains("EPSG") {
         return None;
     }
-    name.rsplit([':', '/', '#']).next()?.parse().ok()
+    // A compound of a plane and a height system: the plane one comes first.
+    let plane = if let Some((_, parts)) = name.split_once("crs-compound?") {
+        parts.split('&').find_map(|p| p.strip_prefix("1="))?
+    } else if let Some((_, parts)) = name.split_once("crs,") {
+        parts.split(',').next()?
+    } else {
+        name.split('+').next()?
+    };
+    plane.rsplit([':', '/', '#']).next()?.parse().ok()
+}
+
+/// Whether two names mean one reference system, as far as this crate knows
+/// the notations.
+pub(crate) fn same_srs(a: &str, b: &str) -> bool {
+    a == b || epsg(a).is_some_and(|c| Some(c) == epsg(b))
+}
+
+fn srs_within(e: &Element, into: &mut Vec<String>) {
+    into.extend(srs(e));
+    e.children().for_each(|c| srs_within(c, into));
 }
 
 /// A geometry of straight lines only. With the feature `serde` it has the
@@ -396,37 +489,84 @@ pub enum Flat {
 impl Geometry {
     /// The geometry with arcs replaced by lines that leave them by no more
     /// than `deviation`, and without heights.
-    #[must_use]
-    pub fn flat(&self, deviation: f64) -> Flat {
-        let line = |c: &Curve| c.linearize(deviation).iter().map(|p| [p.x, p.y]).collect();
-        match &self.shape {
+    ///
+    /// # Errors
+    ///
+    /// Refuses a deviation that is not a positive number, and one that would
+    /// need more than a million positions.
+    pub fn flat(&self, deviation: f64) -> Result<Flat> {
+        let mut left = MOST_POSITIONS;
+        let mut line = |c: &Curve| -> Result<Vec<[f64; 2]>> {
+            let line = c.linearize_within(deviation, &mut left)?;
+            Ok(line.iter().map(|p| [p.x, p.y]).collect())
+        };
+        Ok(match &self.shape {
             Shape::Points(p) => Flat::MultiPoint(p.iter().map(|p| [p.x, p.y]).collect()),
-            Shape::Curves(c) => Flat::MultiLineString(c.iter().map(line).collect()),
-            Shape::Areas(a) => Flat::MultiPolygon(
-                a.iter()
-                    .map(|p| {
+            Shape::Curves(c) => Flat::MultiLineString(c.iter().map(line).collect::<Result<_>>()?),
+            Shape::Areas(a) => {
+                let mut areas = Vec::new();
+                for p in a {
+                    areas.push(
                         std::iter::once(&p.exterior)
                             .chain(&p.interior)
-                            .map(line)
-                            .collect()
-                    })
-                    .collect(),
-            ),
+                            .map(&mut line)
+                            .collect::<Result<_>>()?,
+                    );
+                }
+                Flat::MultiPolygon(areas)
+            }
+        })
+    }
+}
+
+/// Most positions made out of arcs in one go: an arc takes some thirty bytes
+/// in a file, and could take any amount of memory as lines.
+const MOST_POSITIONS: usize = 1_000_000;
+
+impl Segment {
+    fn ends(&self) -> Option<(Position, Position)> {
+        match self {
+            Self::Line(p) | Self::Arc(p) => Some((*p.first()?, *p.last()?)),
+            Self::Circle(p) => Some((p[0], p[0])),
         }
     }
 }
 
+/// A straight or circular part of a curve between two positions.
+enum Piece {
+    Line(Position, Position),
+    Arc(Arc),
+}
+
 impl Curve {
     fn ends(&self) -> Option<(Position, Position)> {
-        let first = match self.segments.first()? {
-            Segment::Line(p) | Segment::Arc(p) => *p.first()?,
-            Segment::Circle(p) => p[0],
-        };
-        let last = match self.segments.last()? {
-            Segment::Line(p) | Segment::Arc(p) => *p.last()?,
-            Segment::Circle(p) => p[0],
-        };
-        Some((first, last))
+        Some((
+            self.segments.first()?.ends()?.0,
+            self.segments.last()?.ends()?.1,
+        ))
+    }
+
+    /// Its parts in order, with a line across every gap between segments.
+    fn pieces(&self) -> impl Iterator<Item = Piece> + '_ {
+        let mut end = None;
+        self.segments.iter().flat_map(move |s| {
+            let ends = s.ends();
+            let gap = match (end, ends) {
+                (Some(a), Some((b, _))) if a != b => Some(Piece::Line(a, b)),
+                _ => None,
+            };
+            end = ends.map(|(_, e)| e).or(end);
+            let parts: Box<dyn Iterator<Item = Piece>> = match s {
+                Segment::Line(p) => Box::new(p.windows(2).map(|w| Piece::Line(w[0], w[1]))),
+                Segment::Arc(p) => Box::new(
+                    p.windows(3)
+                        .step_by(2)
+                        .flat_map(|w| arc(w[0], w[1], w[2], false)),
+                ),
+                Segment::Circle([a, b, c]) => Box::new(arc(*a, *b, *c, true).into_iter()),
+            };
+            gap.into_iter().chain(parts)
+        })
     }
 
     /// Whether it ends where it starts, within `tolerance`.
@@ -436,69 +576,200 @@ impl Curve {
     }
 
     /// The curve as straight lines that stay within `deviation` of its arcs.
-    #[must_use]
-    pub fn linearize(&self, deviation: f64) -> Vec<Position> {
+    ///
+    /// # Errors
+    ///
+    /// Refuses a deviation that is not a positive number, and one that would
+    /// need more than a million positions.
+    pub fn linearize(&self, deviation: f64) -> Result<Vec<Position>> {
+        self.linearize_within(deviation, &mut { MOST_POSITIONS })
+    }
+
+    fn linearize_within(&self, deviation: f64, left: &mut usize) -> Result<Vec<Position>> {
+        if !(deviation.is_finite() && deviation > 0.0) {
+            return Err(format!("{deviation} is not a deviation"));
+        }
         let mut out: Vec<Position> = Vec::new();
         for s in &self.segments {
             match s {
                 Segment::Line(p) => out.extend(p),
                 Segment::Arc(p) => {
                     for w in p.windows(3).step_by(2) {
-                        arc(w[0], w[1], w[2], false, deviation, &mut out);
+                        flatten(w[0], w[1], w[2], false, deviation, left, &mut out)?;
                     }
                 }
-                Segment::Circle([a, b, c]) => arc(*a, *b, *c, true, deviation, &mut out),
+                Segment::Circle([a, b, c]) => {
+                    flatten(*a, *b, *c, true, deviation, left, &mut out)?;
+                }
             }
         }
         out.dedup();
-        out
+        Ok(out)
     }
 }
 
-/// Adds the arc from `a` over `b` to `c`, or the full circle back to `a`.
-fn arc(a: Position, b: Position, c: Position, full: bool, deviation: f64, out: &mut Vec<Position>) {
-    use std::f64::consts::TAU;
-    // Relative to `a`: the coordinates are large, the arcs small.
-    let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
-    let d = 2.0 * (bx * cy - by * cx);
-    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
-    let (ux, uy) = ((cy * b2 - by * c2) / d, (bx * c2 - cx * b2) / d);
-    let r = ux.hypot(uy);
-    // Three positions in a line: no circle, the straight line through them.
-    if !r.is_finite() || r > 1e7 {
-        out.extend([a, b, c]);
-        return;
+/// A circular arc from `a` to `c`.
+struct Arc {
+    a: Position,
+    c: Position,
+    /// Its centre relative to `a`: the coordinates are large, the arcs small.
+    ux: f64,
+    uy: f64,
+    r: f64,
+    /// Angle at the centre where it starts, and how far it turns: positive
+    /// against the clock.
+    start: f64,
+    sweep: f64,
+}
+
+/// Greatest radius taken for a circle; above it, a line.
+const STRAIGHT: f64 = 1e7;
+
+impl Arc {
+    /// The arc from `a` over `b` to `c`, or the full circle back to `a`; none
+    /// for positions in a line.
+    fn through(a: Position, b: Position, c: Position, full: bool) -> Option<Self> {
+        use std::f64::consts::TAU;
+        let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+        let d = 2.0 * (bx * cy - by * cx);
+        let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
+        let (ux, uy) = ((cy * b2 - by * c2) / d, (bx * c2 - cx * b2) / d);
+        let r = ux.hypot(uy);
+        if !r.is_finite() || r > STRAIGHT || r == 0.0 {
+            return None;
+        }
+        let start = (-uy).atan2(-ux);
+        let turn = ((cy - uy).atan2(cx - ux) - start).rem_euclid(TAU);
+        let sweep = match (full, d > 0.0) {
+            (true, true) => TAU,
+            (true, false) => -TAU,
+            (false, true) => turn,
+            (false, false) => turn - TAU,
+        };
+        Some(Self {
+            a,
+            c: if full { a } else { c },
+            ux,
+            uy,
+            r,
+            start,
+            sweep,
+        })
     }
-    let angle = |x: f64, y: f64| (y - uy).atan2(x - ux);
-    let start = angle(0.0, 0.0);
-    let turn = |to: f64| (to - start).rem_euclid(TAU);
-    let sweep = match (full, d > 0.0) {
-        (true, true) => TAU,
-        (true, false) => -TAU,
-        (false, true) => turn(angle(cx, cy)),
-        (false, false) => turn(angle(cx, cy)) - TAU,
+
+    /// The position relative to the centre.
+    fn off_centre(&self, p: Position) -> (f64, f64) {
+        (p.x - self.a.x - self.ux, p.y - self.a.y - self.uy)
+    }
+
+    fn distance(&self, p: Position) -> f64 {
+        use std::f64::consts::TAU;
+        let (x, y) = self.off_centre(p);
+        let turn = (y.atan2(x) - self.start).rem_euclid(TAU);
+        let along = if self.sweep > 0.0 {
+            turn <= self.sweep
+        } else {
+            turn - TAU >= self.sweep || turn == 0.0
+        };
+        if along {
+            (x.hypot(y) - self.r).abs()
+        } else {
+            p.distance(self.a).min(p.distance(self.c))
+        }
+    }
+
+    /// Whether a position lies between the arc and the line from its start to
+    /// its end.
+    fn cuts_off(&self, p: Position) -> bool {
+        let (x, y) = self.off_centre(p);
+        // An arc against the clock is on the right of that line.
+        x.hypot(y) < self.r
+            && (self.a == self.c || is_left(self.a, self.c, p) != (self.sweep > 0.0))
+    }
+
+    /// The area between the arc and that line, positive against the clock.
+    fn segment_area(&self) -> f64 {
+        self.r * self.r / 2.0 * (self.sweep - self.sweep.sin())
+    }
+}
+
+/// The parts of an arc: itself, or the line through positions in a line.
+fn arc(a: Position, b: Position, c: Position, full: bool) -> Vec<Piece> {
+    match Arc::through(a, b, c, full) {
+        Some(arc) => vec![Piece::Arc(arc)],
+        None => vec![Piece::Line(a, b), Piece::Line(b, c)],
+    }
+}
+
+/// Adds the arc from `a` over `b` to `c`, or the full circle, as lines.
+fn flatten(
+    a: Position,
+    b: Position,
+    c: Position,
+    full: bool,
+    deviation: f64,
+    left: &mut usize,
+    out: &mut Vec<Position>,
+) -> Result<()> {
+    let Some(arc) = Arc::through(a, b, c, full) else {
+        out.extend([a, b, c]);
+        return Ok(());
     };
-    let step = 2.0 * (1.0 - (deviation / r).clamp(1e-9, 1.0)).acos();
+    // The chord of an angle t leaves the arc by r (1 - cos(t / 2)).
+    let step = 4.0 * (deviation / arc.r / 2.0).min(0.5).sqrt().asin();
+    let n = (arc.sweep.abs() / step).ceil().max(2.0);
+    #[allow(clippy::cast_precision_loss)]
+    let most = *left as f64;
+    if n > most {
+        return Err(format!(
+            "arcs of more than {MOST_POSITIONS} positions at a deviation of {deviation}"
+        ));
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = ((sweep.abs() / step).ceil()).clamp(2.0, 10_000.0) as u32;
+    let n = n as u32;
+    *left -= n as usize;
     out.push(a);
     for i in 1..n {
-        let t = start + sweep * f64::from(i) / f64::from(n);
+        let t = arc.start + arc.sweep * f64::from(i) / f64::from(n);
         out.push(Position {
-            x: a.x + ux + r * t.cos(),
-            y: a.y + uy + r * t.sin(),
+            x: a.x + arc.ux + arc.r * t.cos(),
+            y: a.y + arc.uy + arc.r * t.sin(),
             z: None,
         });
     }
-    out.push(if full { a } else { c });
+    out.push(arc.c);
+    Ok(())
 }
 
-fn signed_area(p: &[Position]) -> f64 {
-    let Some(o) = p.first() else { return 0.0 };
-    p.windows(2)
-        .map(|w| (w[0].x - o.x) * (w[1].y - o.y) - (w[1].x - o.x) * (w[0].y - o.y))
-        .sum::<f64>()
-        / 2.0
+fn signed_area(c: &Curve) -> f64 {
+    let Some((o, _)) = c.ends() else { return 0.0 };
+    let line =
+        |a: Position, b: Position| ((a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)) / 2.0;
+    c.pieces()
+        .map(|p| match p {
+            Piece::Line(a, b) => line(a, b),
+            Piece::Arc(arc) => line(arc.a, arc.c) + arc.segment_area(),
+        })
+        .sum()
+}
+
+/// Whether the ray from `p` to the right crosses the line. A position on the
+/// line counts as right of it, and one as high as an end as above that end,
+/// so that lines which meet are never counted twice.
+fn crosses(a: Position, b: Position, p: Position) -> bool {
+    (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+}
+
+/// Whether `p` is left of the line from `a` to `b`, by the rule of [`crosses`]
+/// for positions on it.
+fn is_left(a: Position, b: Position, p: Position) -> bool {
+    if (a.y > p.y) != (b.y > p.y) {
+        crosses(a, b, p) == (b.y > a.y)
+    } else if a.y.total_cmp(&b.y).is_eq() {
+        (p.y >= a.y) == (b.x > a.x)
+    } else {
+        (b.x - a.x) * (p.y - a.y) > (b.y - a.y) * (p.x - a.x)
+    }
 }
 
 fn segment_distance(p: Position, a: Position, b: Position) -> f64 {
@@ -513,15 +784,14 @@ fn segment_distance(p: Position, a: Position, b: Position) -> f64 {
 }
 
 fn encloses(ring: &Curve, p: Position) -> bool {
-    let line = ring.linearize(0.001);
-    let mut inside = false;
-    for w in line.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-    }
-    inside
+    let closing = ring.ends().map(|(a, b)| Piece::Line(b, a));
+    ring.pieces().chain(closing).fold(false, |inside, piece| {
+        inside
+            != match piece {
+                Piece::Line(a, b) => crosses(a, b, p),
+                Piece::Arc(arc) => crosses(arc.a, arc.c, p) != arc.cuts_off(p),
+            }
+    })
 }
 
 #[cfg(test)]
@@ -537,6 +807,133 @@ mod tests {
 
     const SQUARE: &str = "<LinearRing><posList>0 0 10 0 10 10 0 10 0 0</posList></LinearRing>";
     const HOLE: &str = "<LinearRing><posList>4 4 4 6 6 6 6 4 4 4</posList></LinearRing>";
+
+    /// A polygon whose outer ring is one curve of this segment.
+    fn area(segment: &str) -> String {
+        format!(
+            "<Polygon><exterior><Ring><curveMember><Curve><segments>{segment}</segments></Curve></curveMember></Ring></exterior></Polygon>"
+        )
+    }
+
+    /// A polygon whose outer ring has a member per part.
+    fn ring(parts: &str) -> String {
+        let members = parts.replace(
+            '|',
+            "</posList></LineString></curveMember><curveMember><LineString><posList>",
+        );
+        format!(
+            "<Polygon><exterior><Ring><curveMember><LineString><posList>{members}</posList></LineString></curveMember></Ring></exterior></Polygon>"
+        )
+    }
+
+    #[test]
+    fn a_ring_closed_within_two_millimetres_is_closed() {
+        let g = geometry("<Polygon><exterior><LinearRing><posList>0 5.000 0 0 10 0 10 10 0 10 0 5.0015</posList></LinearRing></exterior></Polygon>").unwrap();
+        assert_eq!(g.locate(-100.0, 5.001, 0.002), Location::Outside);
+        assert_eq!(g.locate(5.0, 5.001, 0.002), Location::Inside);
+        let Flat::MultiPolygon(a) = g.flat(0.01).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a[0][0].first(), a[0][0].last());
+        assert!(geometry(&ring("0 0 10 0|10 0 10 10 0 10|0 10 0 0")).is_ok());
+    }
+
+    #[test]
+    fn a_position_near_an_arc_is_measured_to_the_arc() {
+        let g = geometry(&area(
+            "<Circle><posList>100 0 0 100 -100 0</posList></Circle>",
+        ))
+        .unwrap();
+        let half = geometry(
+            "<Curve><segments><Arc><posList>100 0 0 100 -100 0</posList></Arc></segments></Curve>",
+        )
+        .unwrap();
+        for i in 0..360 {
+            let t = f64::from(i).to_radians();
+            let at = |g: &Geometry, r: f64, tol: f64| g.locate(r * t.cos(), r * t.sin(), tol);
+            assert_eq!(at(&g, 100.001, 0.002), Location::Boundary, "{i}");
+            assert_eq!(at(&g, 100.5, 1.0), Location::Boundary, "{i}");
+            assert_eq!(at(&g, 98.2, 1.0), Location::Inside, "{i}");
+            assert_eq!(at(&g, 101.1, 1.0), Location::Outside, "{i}");
+            let on = if i <= 180 {
+                Location::Boundary
+            } else {
+                Location::Outside
+            };
+            if i != 359 && i != 181 {
+                assert_eq!(at(&half, 100.001, 0.002), on, "{i}");
+            }
+        }
+        assert!((g.area() - 1e4 * std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    /// Whole numbers put many positions on a chord or level with a corner.
+    #[test]
+    fn arcs_and_their_lines_enclose_the_same_positions() {
+        for segments in [
+            // More and less than half a circle, both ways round.
+            "<Arc><posList>0 0 9 3 0 6</posList></Arc><LineStringSegment><posList>0 6 -6 6 -6 0 0 0</posList></LineStringSegment>",
+            "<Arc><posList>0 0 1 3 0 6</posList></Arc><LineStringSegment><posList>0 6 -6 6 -6 0 0 0</posList></LineStringSegment>",
+            "<Arc><posList>0 0 -1 3 0 6</posList></Arc><LineStringSegment><posList>0 6 -6 6 -6 0 0 0</posList></LineStringSegment>",
+            "<Arc><posList>0 6 9 3 0 0</posList></Arc><LineStringSegment><posList>0 0 -6 0 -6 6 0 6</posList></LineStringSegment>",
+            "<Arc><posList>-6 0 -3 -9 0 0</posList></Arc><LineStringSegment><posList>0 0 0 6 -6 6 -6 0</posList></LineStringSegment>",
+            "<Arc><posList>-6 0 -3 1 0 0</posList></Arc><LineStringSegment><posList>0 0 0 6 -6 6 -6 0</posList></LineStringSegment>",
+            "<Arc><posList>0 0 7 1 6 6</posList></Arc><LineStringSegment><posList>6 6 -6 6 0 0</posList></LineStringSegment>",
+            "<ArcString><posList>5 0 0 5 -5 0 0 -5 5 0</posList></ArcString>",
+            "<Circle><posList>5 0 0 5 -5 0</posList></Circle>",
+        ] {
+            let g = geometry(&area(segments)).unwrap();
+            let Flat::MultiPolygon(a) = g.flat(1e-5).unwrap() else {
+                panic!()
+            };
+            let p = |p: &[f64; 2]| Position {
+                x: p[0],
+                y: p[1],
+                z: None,
+            };
+            let lines = Curve {
+                segments: vec![Segment::Line(a[0][0].iter().map(p).collect())],
+            };
+            let lines = Geometry {
+                srs: None,
+                shape: Shape::Areas(vec![Polygon {
+                    exterior: lines,
+                    interior: Vec::new(),
+                }]),
+            };
+            assert!((g.area() - lines.area()).abs() < 1e-3, "{segments}");
+            for x in -28..=28 {
+                for y in -28..=28 {
+                    let (x, y) = (f64::from(x) / 2.0, f64::from(y) / 2.0);
+                    assert_eq!(
+                        g.locate(x, y, 1e-3),
+                        lines.locate(x, y, 1e-3),
+                        "{segments} {x} {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_wide_arcs_take_no_memory_and_flat_refuses_them() {
+        let arcs = " 5e6 5e6 1e7 0 5e6 -5e6 0 0".repeat(5000);
+        let g = geometry(&area(&format!(
+            "<ArcString><posList>0 0{arcs}</posList></ArcString>"
+        )))
+        .unwrap();
+        let _ = g.locate(1.0, 1.0, 0.002);
+        assert!(g.flat(0.01).is_err());
+        for d in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+            assert!(g.flat(d).is_err());
+        }
+    }
+
+    #[test]
+    fn the_reference_system_may_stand_on_a_part() {
+        let g = geometry(&format!("<MultiSurface><surfaceMember><Polygon srsName='EPSG:25833'><exterior>{SQUARE}</exterior></Polygon></surfaceMember></MultiSurface>")).unwrap();
+        assert_eq!(g.epsg(), Some(25833));
+    }
 
     #[test]
     fn a_polygon_with_a_hole() {
@@ -562,7 +959,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            (g.area() - 50.0 * std::f64::consts::PI).abs() < 0.05,
+            (g.area() - 50.0 * std::f64::consts::PI).abs() < 1e-6,
             "{}",
             g.area()
         );
@@ -577,7 +974,7 @@ mod tests {
             let c = Curve {
                 segments: vec![Segment::Arc(vec![p(1.0, 0.0), mid, p(-1.0, 0.0)])],
             };
-            let line = c.linearize(0.001);
+            let line = c.linearize(0.001).unwrap();
             assert!(
                 line.iter()
                     .all(|q| (q.x.hypot(q.y) - 1.0).abs() < 1e-9 && q.y * want > -1e-9)
@@ -587,11 +984,11 @@ mod tests {
             segments: vec![Segment::Circle([p(1.0, 0.0), p(0.0, 1.0), p(-1.0, 0.0)])],
         };
         assert!(circle.is_closed(0.0));
-        assert!((signed_area(&circle.linearize(1e-5)) - std::f64::consts::PI).abs() < 1e-3);
+        assert!((signed_area(&circle) - std::f64::consts::PI).abs() < 1e-9);
         let flat = Curve {
             segments: vec![Segment::Arc(vec![p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0)])],
         };
-        assert_eq!(flat.linearize(0.01).len(), 3);
+        assert_eq!(flat.linearize(0.01).unwrap().len(), 3);
     }
 
     #[test]
@@ -624,6 +1021,22 @@ mod tests {
             "<Polygon><exterior><LinearRing><posList>0 0 1 0 1 1</posList></LinearRing></exterior></Polygon>",
             "<MultiSurface></MultiSurface>",
             "<Solid></Solid>",
+            // Parts in the wrong order, one missing, one the wrong way round.
+            &ring("0 0 10 0|10 10 0 10|10 0 10 10|0 10 0 0"),
+            &ring("0 0 10 0|0 10 0 0"),
+            &ring("0 0 10 0|0 10 10 10 10 0|0 10 0 0"),
+            // A vertex and an area in other notations of GML.
+            "<Polygon><exterior><LinearRing><pos>0 0</pos><pos>10 0</pos><pointProperty><Point><pos>10 10</pos></Point></pointProperty><pos>0 10</pos><pos>0 0</pos></LinearRing></exterior></Polygon>",
+            &format!(
+                "<MultiSurface><surfaceMember><Polygon><exterior>{SQUARE}</exterior></Polygon></surfaceMember><surfaceMembers/></MultiSurface>"
+            ),
+            // No circle, and an arc that is a point or a circle.
+            &area("<Circle><posList>10 0 -10 0 10 0</posList></Circle>"),
+            &area("<Circle><posList>10 0 0 0 -10 0</posList></Circle>"),
+            &area("<Arc><posList>10 0 0 10 10 0</posList></Arc>"),
+            &format!(
+                "<MultiSurface srsName='EPSG:25832'><surfaceMember><Polygon srsName='EPSG:25833'><exterior>{SQUARE}</exterior></Polygon></surfaceMember></MultiSurface>"
+            ),
         ] {
             assert!(geometry(bad).is_err(), "{bad}");
         }
@@ -638,6 +1051,15 @@ mod tests {
             ("http://www.opengis.net/gml/srs/epsg.xml#25832", Some(25832)),
             ("urn:adv:crs:ETRS89_UTM32", Some(25832)),
             ("urn:adv:crs:DE_DHDN_3GK3", Some(31467)),
+            (
+                "urn:ogc:def:crs,crs:EPSG::25832,crs:EPSG::7837",
+                Some(25832),
+            ),
+            (
+                "http://www.opengis.net/def/crs-compound?1=http://www.opengis.net/def/crs/EPSG/0/25833&2=http://www.opengis.net/def/crs/EPSG/0/7837",
+                Some(25833),
+            ),
+            ("EPSG:25832+7837", Some(25832)),
             ("urn:adv:crs:SOMETHING", None),
             ("25832", None),
         ] {

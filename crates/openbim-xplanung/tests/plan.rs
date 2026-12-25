@@ -295,7 +295,7 @@ fn what_holds_at_a_position() {
     let line = d.geometry(d.feature("g").unwrap()).unwrap().unwrap();
     assert!(matches!(line.shape, Shape::Curves(_)));
     assert_eq!(
-        line.flat(0.01),
+        line.flat(0.01).unwrap(),
         Flat::MultiLineString(vec![vec![[5.0, 5.0], [20.0, 5.0]]])
     );
     assert_eq!(
@@ -401,6 +401,232 @@ fn before_6_0_each_family_of_plans_has_its_own_legal_characters() {
     );
     assert_eq!(binding("RP_Achse", "1000"), (None, None));
     assert_eq!(binding("LP_Erholung", "3000"), (None, None));
+}
+
+#[test]
+fn a_property_means_what_its_class_makes_of_it() {
+    let limits = |class: &str, inside: &str| {
+        let d = read(
+            Version::V6_1,
+            &format!("<{class} gml:id='a'>{inside}</{class}>"),
+        );
+        let s = d.stipulations(&d.features[0]);
+        assert!(s.issues.is_empty() && s.uninterpreted.is_empty(), "{s:?}");
+        s.limits
+            .iter()
+            .map(|l| (l.quantity, l.bound, l.value))
+            .collect::<Vec<_>>()
+    };
+    let depth = "<bautiefe uom='m'>5</bautiefe>";
+    assert_eq!(
+        limits("BP_StrassenbegrenzungsLinie", depth),
+        [(Quantity::StreetSetback, Bound::Minimum, 5.0)]
+    );
+    assert_eq!(
+        limits("BP_BauGrenze", depth),
+        [(Quantity::BuildingDepth, Bound::Maximum, 5.0)]
+    );
+    for class in ["BP_NebenanlagenFlaeche", "BP_GemeinschaftsanlagenFlaeche"] {
+        assert_eq!(
+            limits(class, "<Zmax>1</Zmax><ZUmax>2</ZUmax>"),
+            [
+                (Quantity::GarageStoreys, Bound::Maximum, 1.0),
+                (Quantity::GarageBasementStoreys, Bound::Maximum, 2.0),
+            ]
+        );
+    }
+}
+
+#[test]
+fn nothing_said_about_a_roof_or_a_height_is_lost() {
+    let s = only(
+        Version::V6_1,
+        "<dachgestaltung><BP_Dachgestaltung><DNmax uom='grad'>30</DNmax><dachform>3100</dachform>\
+         <detaillierteDachform codeSpace='x'>31001</detaillierteDachform>\
+         <hoehenangabe><XP_Hoehenangabe><hoehenbezug>2000</hoehenbezug><hMax uom='m'>9</hMax><neu>1</neu></XP_Hoehenangabe></hoehenangabe>\
+         </BP_Dachgestaltung></dachgestaltung>\
+         <hoehenangabe><XP_Hoehenangabe><bezugspunkt>2000</bezugspunkt><hMax uom='m'>-</hMax></XP_Hoehenangabe></hoehenangabe>\
+         <hoehenangabe><XP_Hoehenangabe><h uom='m'>7</h></XP_Hoehenangabe></hoehenangabe>\
+         <baugrenze xlink:href='#x'/><text>T</text><aufschrift>A</aufschrift>",
+    );
+    let h = &s.roofs[0].heights[0];
+    assert_eq!((h.bound, h.metres), (Bound::Maximum, 9.0));
+    assert!(h.point.is_none() && h.point_text.is_none());
+    assert_eq!(
+        s.uninterpreted,
+        [
+            "baugrenze",
+            "dachgestaltung/detaillierteDachform",
+            "dachgestaltung/hoehenangabe/neu"
+        ]
+    );
+    let named: Vec<_> = s.issues.iter().map(|i| i.property.as_str()).collect();
+    assert_eq!(named, ["hMax", "hoehenangabe"]);
+    assert!(s.heights.is_empty() && s.height_ranges.is_empty());
+    assert_eq!(
+        (s.text.as_deref(), s.inscription.as_deref()),
+        (Some("T"), Some("A"))
+    );
+}
+
+#[test]
+fn a_height_of_a_place_is_neither_a_limit_nor_a_range() {
+    let d = read(
+        Version::V6_1,
+        "<BP_HoehenMass gml:id='a'><hoehenangabe><XP_Hoehenangabe><hoehenbezug>1200</hoehenbezug>\
+         <h uom='m'>12.5</h></XP_Hoehenangabe></hoehenangabe></BP_HoehenMass>",
+    );
+    let s = d.stipulations(&d.features[0]);
+    assert_eq!(s.spot_heights[0].metres, 12.5);
+    assert_eq!(
+        s.spot_heights[0].datum.as_ref().unwrap().meaning,
+        Some("nhn_dhhn2016")
+    );
+    assert!(s.heights.is_empty() && s.height_ranges.is_empty() && s.issues.is_empty());
+}
+
+#[test]
+fn a_plan_says_what_its_sections_say() {
+    let plan = |version, plan: &str, one: &str, two: &str| {
+        let d = read(
+            version,
+            &format!(
+                "<BP_Plan gml:id='p'>{plan}<bereich xlink:href='#b'/></BP_Plan>---\
+                 <BP_Bereich gml:id='b'>{one}</BP_Bereich>---\
+                 <BP_Bereich gml:id='c'>{two}<gehoertZuPlan xlink:href='#p'/></BP_Bereich>---\
+                 <BP_Bereich gml:id='other'><versionBauNVODatum>2000-01-01</versionBauNVODatum></BP_Bereich>"
+            ),
+        );
+        d.plans().remove(0)
+    };
+    let edition = |date: &str| format!("<versionBauNVODatum>{date}</versionBauNVODatum>");
+    let (old, new) = (edition("1968-11-26"), edition("1990-01-23"));
+    let date = |p: &openbim_xplanung::Plan| p.baunvo.as_ref().and_then(|b| b.date.clone());
+    let p = plan(Version::V5_0, "", &old, &old);
+    assert_eq!(date(&p).as_deref(), Some("1968-11-26"));
+    assert_eq!(p.issues, []);
+    let p = plan(Version::V5_4, "", &old, &new);
+    assert_eq!((date(&p), p.issues.len()), (None, 1));
+    let p = plan(Version::V5_4, &new, &old, "");
+    assert_eq!(
+        (date(&p).as_deref(), p.issues.len()),
+        (Some("1990-01-23"), 1)
+    );
+
+    let change = "<wurdeGeaendertVonPlan><XP_VerbundenerPlan><planName>Neu</planName>\
+        <aenderungsArt>3000</aenderungsArt></XP_VerbundenerPlan></wurdeGeaendertVonPlan>";
+    let more = "<hoehenbezug>NN</hoehenbezug><rechtsverordnungsDatum>2019-09-02</rechtsverordnungsDatum>\
+        <veraenderungssperre>true</veraenderungssperre>";
+    let p = plan(Version::V6_1, &format!("{more}{change}"), change, "");
+    let by: Vec<_> = p.changed_by.iter().map(|c| c.section.as_deref()).collect();
+    assert_eq!(by, [None, Some("b")]);
+    assert_eq!(
+        p.changed_by[1].change.as_ref().unwrap().meaning,
+        Some("replaced")
+    );
+    assert_eq!(p.height_system.as_deref(), Some("NN"));
+    assert_eq!(p.ordinance.as_deref(), Some("2019-09-02"));
+    assert_eq!(p.uninterpreted, ["veraenderungssperre"]);
+}
+
+#[test]
+fn a_reference_out_of_the_document_is_an_issue() {
+    let s = only(
+        Version::V6_1,
+        "<refTextInhalt xlink:href='https://example.org/wfs?id=T1'/><abweichungText xlink:href='T2'/>\
+         <gehoertZuBereich xlink:href='http://example.org/B'/><refTextInhalt xlink:href='#t'/>",
+    );
+    assert_eq!((s.texts, s.section), (vec!["t".to_owned()], None));
+    let named: Vec<_> = s.issues.iter().map(|i| i.property.as_str()).collect();
+    assert_eq!(
+        named,
+        ["refTextInhalt", "abweichungText", "gehoertZuBereich"]
+    );
+}
+
+#[test]
+fn an_area_that_cannot_be_compared_with_the_position_is_an_issue() {
+    let area = |inside: &str| {
+        format!("<BP_BaugebietsTeilFlaeche gml:id='ID'>{inside}</BP_BaugebietsTeilFlaeche>")
+    };
+    let old = AREA
+        .replace(
+            "gml:Polygon>",
+            "gml:Polygon xmlns:gml='http://www.opengis.net/gml'>",
+        )
+        .replace(
+            "</gml:Polygon xmlns:gml='http://www.opengis.net/gml'>",
+            "</gml:Polygon>",
+        );
+    let other = AREA.replace("<gml:Polygon>", "<gml:Polygon srsName='EPSG:31467'>");
+    let same = AREA.replace(
+        "<gml:Polygon>",
+        "<gml:Polygon srsName='urn:ogc:def:crs:EPSG::25832'>",
+    );
+    for (inside, features, issues) in [
+        (same.as_str(), 1, 0),
+        (other.as_str(), 0, 1),
+        (old.as_str(), 0, 1),
+        ("<position xlink:href='#g'/>", 0, 1),
+        ("<position/>", 0, 1),
+        ("<GRZ>0.4</GRZ>", 0, 0),
+    ] {
+        let d = read(Version::V6_1, &area(inside));
+        let here = d.rules_at(5.0, 5.0, 0.002);
+        assert_eq!(
+            (here.features.len(), here.issues.len()),
+            (features, issues),
+            "{inside}"
+        );
+    }
+    let d = read(Version::V6_1, &area(AREA));
+    for (x, y, t) in [
+        (f64::NAN, 5.0, 0.002),
+        (5.0, f64::INFINITY, 0.002),
+        (5.0, 5.0, f64::NAN),
+        (5.0, 5.0, -1.0),
+    ] {
+        let here = d.rules_at(x, y, t);
+        assert_eq!((here.features.len(), here.issues.len()), (0, 1));
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_complete_is_refused() {
+    let answer = |attributes: &str, more: &str| {
+        Document::read(
+            format!(
+                "<wfs:FeatureCollection xmlns:wfs='http://www.opengis.net/wfs/2.0' xmlns:gml='http://www.opengis.net/gml/3.2' {attributes}>\
+                 <wfs:member><BP_Plan xmlns='http://www.xplanung.de/xplangml/6/1' gml:id='a'/></wfs:member>{more}</wfs:FeatureCollection>"
+            )
+            .as_bytes(),
+        )
+    };
+    assert!(answer("numberMatched='1' numberReturned='1'", "").is_ok());
+    assert!(answer("numberMatched='unknown' numberReturned='1'", "").is_ok());
+    for (attributes, more) in [
+        ("numberMatched='100' numberReturned='1'", ""),
+        (
+            "numberMatched='unknown' numberReturned='1'",
+            "<wfs:truncatedResponse/>",
+        ),
+    ] {
+        assert!(matches!(
+            answer(attributes, more),
+            Err(Error::Incomplete { .. })
+        ));
+    }
+    let again = |name: &str| {
+        let more = format!(
+            "<wfs:member><BP_Plan xmlns='http://www.xplanung.de/xplangml/6/1' gml:id='a'>{name}</BP_Plan></wfs:member>"
+        );
+        answer("", &more)
+    };
+    assert_eq!(again("").unwrap().features.len(), 1);
+    assert!(matches!(
+        again("<name>B</name>"),
+        Err(Error::RepeatedId { .. })
+    ));
 }
 
 /// Cuts and flips bytes of a document: every outcome is allowed but a panic.

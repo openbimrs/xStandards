@@ -22,7 +22,18 @@ for rule in document.at(345678.0, 5703456.0)["features"]:
 
 The views are plain dicts and lists. `geometry(id)` has the form of a GeoJSON
 geometry, with coordinates in the reference system of the plan.
-[What to know when relying on the values](https://docs.rs/openbim-xplanung).
+
+What to know when relying on the values:
+
+- `binding` says whether a value is a stipulation or only a note.
+- `issues` lists what could not be read and `uninterpreted` the properties
+  no field covers. Neither is dropped silently: check both.
+- Values are not merged. A building area and the area inside its building
+  lines can both set one; both are returned.
+- `changed_by` names later plans that change this one. They are other files.
+- The texts of a plan are returned as words. They can limit or lift a value.
+
+The fields are described in the [Rust documentation](https://docs.rs/openbim-xplanung).
 
 ## License
 

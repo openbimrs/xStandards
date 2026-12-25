@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "openbim-xplanung"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quick-xml",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "openbim-xplanung-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "openbim-xplanung",
  "pyo3",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "openbim-xplanung-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "js-sys",
  "openbim-xplanung",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "xplanung"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "openbim-xplanung",
 ]

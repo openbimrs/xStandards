@@ -4,7 +4,9 @@
 //! feature that carries them, and say how each is meant: `Z` is the greatest
 //! number of full storeys, `Zzwingend` the prescribed one, and a height
 //! without a point of reference is no limit at all but the range of heights
-//! in which the feature applies. The meanings are those of the object
+//! in which the feature applies. One property can mean different things in
+//! different classes: `Zmax` of an area for garages counts storeys of the
+//! garages. The meanings are those of the object
 //! catalogues of XPlanGML 5.0 to 6.1 and of the conformity conditions,
 //! chapters 4.2, 4.3 and 4.5
 //! (<https://xleitstelle.de/xplanung/releases-xplanung>).
@@ -14,13 +16,14 @@
 //! nothing" from "the plan says something else".
 
 use crate::document::text_of;
-use crate::gml::Location;
+use crate::gml::{Location, same_srs};
 use crate::xml::{Element, GML};
 use crate::{Document, Feature, Version};
 
 /// A value from a code list, with its meaning where this crate knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Code {
     /// The code as the file gives it.
     pub code: String,
@@ -72,8 +75,15 @@ pub enum Quantity {
     /// Sales area in m² (`VF`).
     SalesArea,
     /// Building depth in m, measured from the line that carries it
-    /// (`bautiefe`).
+    /// (`bautiefe` of a building line or limit).
     BuildingDepth,
+    /// Distance of buildings from the line of the street in m (`bautiefe` of
+    /// that line).
+    StreetSetback,
+    /// Storeys of garages above ground (`Zmax` of an area for them).
+    GarageStoreys,
+    /// Storeys of garages below ground (`ZUmax` of an area for them).
+    GarageBasementStoreys,
     /// Slope of the roof in degrees (`DN`).
     RoofPitch,
     /// Direction of the ridge in degrees (`FR`).
@@ -87,6 +97,7 @@ pub enum Quantity {
     derive(serde::Serialize),
     serde(rename_all = "snake_case")
 )]
+#[non_exhaustive]
 pub enum Bound {
     /// At least this much.
     Minimum,
@@ -101,6 +112,7 @@ pub enum Bound {
 /// The unit a value is in; ratios and counts have none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub enum Unit {
     /// Metres.
     #[cfg_attr(feature = "serde", serde(rename = "m"))]
@@ -119,6 +131,7 @@ pub enum Unit {
 /// A number the plan sets.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Limit {
     /// What it is about.
     pub quantity: Quantity,
@@ -135,6 +148,7 @@ pub struct Limit {
 /// A height the plan sets for a point of the building.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Height {
     /// Whether it is a minimum, a maximum or prescribed.
     pub bound: Bound,
@@ -143,7 +157,8 @@ pub struct Height {
     /// The point of the building it holds for, such as the ridge.
     pub point: Option<Code>,
     /// The point in words: a point of its own where `point` is `None`,
-    /// otherwise a clarification.
+    /// otherwise a clarification. Only a height of a [`Roof`] can have
+    /// neither: the file then names no point.
     pub point_text: Option<String>,
     /// What it is measured from.
     pub datum: Option<Code>,
@@ -154,6 +169,7 @@ pub struct Height {
 /// The heights between which a feature applies.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct HeightRange {
     /// From this height in metres.
     pub from: Option<f64>,
@@ -165,9 +181,25 @@ pub struct HeightRange {
     pub datum_text: Option<String>,
 }
 
+/// A height the plan states for a place (`BP_HoehenMass`). Whether it is set
+/// or describes what is there, such as the level of a street, the legal
+/// character and the texts of the feature have to say.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct SpotHeight {
+    /// The height in metres.
+    pub metres: f64,
+    /// What it is measured from.
+    pub datum: Option<Code>,
+    /// The same in words, where no code fits.
+    pub datum_text: Option<String>,
+}
+
 /// What the plan says about the roof. Several mean alternatives.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Roof {
     /// The permitted shapes; empty where none is set.
     pub shapes: Vec<Code>,
@@ -175,13 +207,15 @@ pub struct Roof {
     pub excluded: Vec<Code>,
     /// Limits of the slope.
     pub pitch: Vec<Limit>,
-    /// Heights set for the roof.
+    /// Heights of the building under this roof. They come before those of
+    /// the feature.
     pub heights: Vec<Height>,
 }
 
 /// Something in the file that could not be read as the standard means it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Issue {
     /// The property.
     pub property: String,
@@ -192,6 +226,7 @@ pub struct Issue {
 /// What one feature of a plan stipulates.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Stipulations {
     /// `gml:id` of the feature.
     pub id: Option<String>,
@@ -225,13 +260,18 @@ pub struct Stipulations {
     pub limits: Vec<Limit>,
     /// The heights it sets.
     pub heights: Vec<Height>,
+    /// The heights it states for a place.
+    pub spot_heights: Vec<SpotHeight>,
     /// The roofs it permits.
     pub roofs: Vec<Roof>,
     /// The texts that belong to it, by `gml:id`.
     pub texts: Vec<String>,
-    /// Its inscription or text.
+    /// Its text.
     pub text: Option<String>,
-    /// Properties with a value that no field here interprets.
+    /// Its inscription on the drawing.
+    pub inscription: Option<String>,
+    /// Properties with a value that no field here interprets; those within a
+    /// property with its path, such as `dachgestaltung/detaillierteDachform`.
     pub uninterpreted: Vec<String>,
     /// What could not be read.
     pub issues: Vec<Issue>,
@@ -240,6 +280,7 @@ pub struct Stipulations {
 /// A feature that holds a position, with what it stipulates.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct RuleAt {
     /// Whether the position is inside or on the boundary.
     pub location: Location,
@@ -251,6 +292,7 @@ pub struct RuleAt {
 /// What holds at a position.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct RulesAt {
     /// The features there, in document order.
     pub features: Vec<RuleAt>,
@@ -261,6 +303,7 @@ pub struct RulesAt {
 /// Another plan that changes this one, or is changed by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct LinkedPlan {
     /// Its name.
     pub name: Option<String>,
@@ -268,11 +311,15 @@ pub struct LinkedPlan {
     pub number: Option<String>,
     /// How the one changes the other.
     pub change: Option<Code>,
+    /// The section, by `gml:id`, where only that section of this plan is
+    /// concerned.
+    pub section: Option<String>,
 }
 
 /// A municipality a plan is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Municipality {
     /// Amtlicher Gemeindeschluessel.
     pub ags: Option<String>,
@@ -285,6 +332,7 @@ pub struct Municipality {
 /// The edition of a law a plan is based on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct LegalBasis {
     /// Its name or a description.
     pub name: Option<String>,
@@ -295,6 +343,7 @@ pub struct LegalBasis {
 /// A document the plan refers to, such as the scan of the drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct ExternalReference {
     /// Its name.
     pub name: Option<String>,
@@ -307,6 +356,7 @@ pub struct ExternalReference {
 /// A zoning plan as a whole.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Plan {
     /// `gml:id` of the plan.
     pub id: Option<String>,
@@ -322,14 +372,19 @@ pub struct Plan {
     pub status: Option<Code>,
     /// The day the bylaw was adopted.
     pub adopted: Option<String>,
+    /// The day of the ordinance, where a plan is one, as in Hamburg.
+    pub ordinance: Option<String>,
     /// The day it came into force.
     pub in_force_since: Option<String>,
     /// The day it ceased to be in force.
     pub ended: Option<String>,
-    /// The edition of the BauNVO it applies.
+    /// The edition of the BauNVO it applies. Stated by its sections in
+    /// XPlanGML 5.0 and often until 5.4; an issue where they do not agree.
     pub baunvo: Option<LegalBasis>,
     /// Reference height in metres that relative heights may refer to.
     pub reference_height: Option<f64>,
+    /// The height system of the plan in the words of the file, where stated.
+    pub height_system: Option<String>,
     /// Plans it changes.
     pub changes: Vec<LinkedPlan>,
     /// Plans that change it: read them before relying on this one.
@@ -340,6 +395,8 @@ pub struct Plan {
     pub texts: Vec<String>,
     /// Documents it refers to.
     pub references: Vec<ExternalReference>,
+    /// Properties with a value that no field here interprets.
+    pub uninterpreted: Vec<String>,
     /// What could not be read.
     pub issues: Vec<Issue>,
 }
@@ -347,6 +404,7 @@ pub struct Plan {
 /// A text of a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct Text {
     /// `gml:id` of the text.
     pub id: Option<String>,
@@ -411,6 +469,31 @@ const LIMITS: &[(&str, Quantity, Bound)] = &[
     ("FR", Q::RidgeDirection, Exact),
 ];
 
+/// The table for a class: what a property means there.
+fn limits_of(class: &str) -> impl Fn(&str) -> Option<(Quantity, Bound)> + '_ {
+    move |property| {
+        let garages = matches!(
+            class,
+            "BP_NebenanlagenFlaeche" | "BP_GemeinschaftsanlagenFlaeche"
+        );
+        match (class, property) {
+            ("BP_StrassenbegrenzungsLinie", "bautiefe") => Some((Q::StreetSetback, Minimum)),
+            (_, "Zmax") if garages => Some((Q::GarageStoreys, Maximum)),
+            (_, "ZUmax") if garages => Some((Q::GarageBasementStoreys, Maximum)),
+            _ => within(LIMITS)(property),
+        }
+    }
+}
+
+type Table = [(&'static str, Quantity, Bound)];
+
+fn within(table: &Table) -> impl Fn(&str) -> Option<(Quantity, Bound)> + '_ {
+    |property| {
+        let (_, quantity, bound) = table.iter().find(|(n, ..)| *n == property)?;
+        Some((*quantity, *bound))
+    }
+}
+
 const PITCH: &[(&str, Quantity, Bound)] = &[
     ("DN", Q::RoofPitch, Maximum),
     ("DNmin", Q::RoofPitch, Minimum),
@@ -446,9 +529,60 @@ const HANDLED: &[&str] = &[
     "aufschrift",
     "massstabFaktor",
     "skalierung",
-    "baugrenze",
-    "baulinie",
 ];
+
+/// The same for a plan as a whole.
+const HANDLED_OF_PLAN: &[&str] = &[
+    "raeumlicherGeltungsbereich",
+    "name",
+    "nummer",
+    "gemeinde",
+    "planArt",
+    "rechtsstand",
+    "satzungsbeschlussDatum",
+    "rechtsverordnungsDatum",
+    "inkrafttretensDatum",
+    "untergangsDatum",
+    "versionBauNVO",
+    "versionBauNVOText",
+    "versionBauNVODatum",
+    "bezugshoehe",
+    "hoehenbezug",
+    "aendert",
+    "aendertPlan",
+    "aendertPlanBereich",
+    "wurdeGeaendertVon",
+    "wurdeGeaendertVonPlan",
+    "wurdeGeaendertVonPlanBereich",
+    "bereich",
+    "texte",
+    "externeReferenz",
+    "erstellungsMassstab",
+];
+
+const HANDLED_OF_HEIGHT: &[&str] = &[
+    "bezugspunkt",
+    "bezugspunktText",
+    "abweichenderBezugspunkt",
+    "hoehenbezug",
+    "abweichenderHoehenbezug",
+    "h",
+    "hMin",
+    "hMax",
+    "hZwingend",
+];
+
+const HANDLED_OF_ROOF: &[&str] = &["dachform", "ausschlussDachform", "hoehenangabe"];
+
+/// The properties with a value that `handled` does not name.
+fn unread(e: &Element, path: &str, handled: impl Fn(&str) -> bool) -> Vec<String> {
+    e.children()
+        .filter(|p| &*p.name.namespace != GML && !p.is_nil())
+        .map(|p| p.name.local.as_str())
+        .filter(|n| !handled(n))
+        .map(|n| format!("{path}{n}"))
+        .collect()
+}
 
 impl Quantity {
     fn unit(self) -> Option<Unit> {
@@ -457,7 +591,9 @@ impl Quantity {
                 Some(Unit::SquareMetre)
             }
             Self::Volume => Some(Unit::CubicMetre),
-            Self::PlotWidth | Self::PlotDepth | Self::BuildingDepth => Some(Unit::Metre),
+            Self::PlotWidth | Self::PlotDepth | Self::BuildingDepth | Self::StreetSetback => {
+                Some(Unit::Metre)
+            }
             Self::RoofPitch | Self::RidgeDirection => Some(Unit::Degree),
             _ => None,
         }
@@ -470,6 +606,8 @@ impl Quantity {
                 | Self::SetBackStoreys
                 | Self::RoofStoreys
                 | Self::BasementStoreys
+                | Self::GarageStoreys
+                | Self::GarageBasementStoreys
                 | Self::Dwellings
         )
     }
@@ -490,9 +628,19 @@ impl Unit {
     }
 }
 
+/// Which numbers make sense.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Measure,
+    /// Whole numbers.
+    Count,
+    /// Heights may be negative, unlike every other measure.
+    Level,
+}
+
 /// Reads a number and checks that its unit is the one it must be in: a value
 /// in another unit is an issue, never a silently wrong limit.
-fn number(e: &Element, unit: Option<Unit>, count: bool) -> Result<Option<f64>, String> {
+fn number(e: &Element, unit: Option<Unit>, kind: Kind) -> Result<Option<f64>, String> {
     let t = e.text();
     if t.is_empty() || e.is_nil() {
         return Ok(None);
@@ -502,10 +650,10 @@ fn number(e: &Element, unit: Option<Unit>, count: bool) -> Result<Option<f64>, S
         .ok()
         .filter(|v: &f64| v.is_finite())
         .ok_or_else(|| format!("{t:?} is not a number"))?;
-    if v < 0.0 {
+    if v < 0.0 && kind != Kind::Level {
         return Err(format!("{t} is negative"));
     }
-    if count && v.fract() != 0.0 {
+    if kind == Kind::Count && v.fract() != 0.0 {
         return Err(format!("{t} is not a whole number"));
     }
     match (unit, e.attribute("", "uom")) {
@@ -529,8 +677,8 @@ impl Reading<'_> {
         });
     }
 
-    fn value(&mut self, e: &Element, unit: Option<Unit>, count: bool) -> Option<f64> {
-        match number(e, unit, count) {
+    fn value(&mut self, e: &Element, unit: Option<Unit>, kind: Kind) -> Option<f64> {
+        match number(e, unit, kind) {
             Ok(v) => v,
             Err(d) => {
                 self.issue(&e.name.local, d);
@@ -548,14 +696,22 @@ impl Reading<'_> {
         value
     }
 
-    fn limits(&mut self, e: &Element, table: &[(&str, Quantity, Bound)]) -> Vec<Limit> {
+    fn limits(
+        &mut self,
+        e: &Element,
+        table: impl Fn(&str) -> Option<(Quantity, Bound)>,
+    ) -> Vec<Limit> {
         let mut out = Vec::new();
         for p in e.children() {
-            let Some((_, quantity, bound)) = table.iter().find(|(n, ..)| *n == p.name.local) else {
+            let Some((quantity, bound)) = table(&p.name.local) else {
                 continue;
             };
-            if let Some(value) = self.value(p, quantity.unit(), quantity.is_count()) {
-                let (quantity, bound) = (*quantity, *bound);
+            let kind = if quantity.is_count() {
+                Kind::Count
+            } else {
+                Kind::Measure
+            };
+            if let Some(value) = self.value(p, quantity.unit(), kind) {
                 out.push(Limit {
                     quantity,
                     bound,
@@ -563,6 +719,25 @@ impl Reading<'_> {
                     unit: quantity.unit(),
                     property: p.name.local.clone(),
                 });
+            }
+        }
+        out
+    }
+
+    /// The features a property refers to. What a text or a section elsewhere
+    /// says cannot be known, and is an issue.
+    fn local(&mut self, e: &Element, property: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in e.named(property).filter(|p| !p.is_nil()) {
+            match p.href().map(|h| (h, h.strip_prefix('#'))) {
+                Some((_, Some(id))) => out.push(id.to_owned()),
+                Some((to, None)) => {
+                    self.issue(
+                        property,
+                        format!("refers to {to:?}, outside of the document"),
+                    );
+                }
+                None => self.issue(property, "refers to nothing".to_owned()),
             }
         }
         out
@@ -582,20 +757,36 @@ impl Reading<'_> {
 
     /// Heights with a point of the building limit it; without one they bound
     /// where the feature applies.
-    fn heights(&mut self, e: &Element) -> (Vec<Height>, Vec<HeightRange>) {
-        let (mut heights, mut ranges) = (Vec::new(), Vec::new());
+    fn heights(&mut self, e: &Element, of: HeightsOf) -> Heights {
+        let mut out = Heights::default();
         for h in e.named("hoehenangabe").flat_map(Element::children) {
             let point = self.code(h, "bezugspunkt", List::HeightPoint);
             let own_point = text_of(h, "abweichenderBezugspunkt");
             let datum = self.code(h, "hoehenbezug", List::HeightDatum);
             let datum_text = text_of(h, "abweichenderHoehenbezug");
-            let mut at = |property: &str| h.child(property).and_then(|e| self.value_of_height(e));
+            let mut at =
+                |property: &str| self.value(h.child(property)?, Some(Unit::Metre), Kind::Level);
             let (h_, min, max, exact) = (at("h"), at("hMin"), at("hMax"), at("hZwingend"));
-            if point.is_none() && own_point.is_none() {
-                if h_.or(min).or(max).or(exact).is_some() {
-                    ranges.push(HeightRange {
+            out.uninterpreted.extend(unread(h, "hoehenangabe/", |n| {
+                HANDLED_OF_HEIGHT.contains(&n)
+            }));
+            if point.is_none() && own_point.is_none() && of != HeightsOf::Roof {
+                if let (HeightsOf::Place, Some(metres)) = (of, h_) {
+                    out.spots.push(SpotHeight {
+                        metres,
+                        datum: datum.clone(),
+                        datum_text: datum_text.clone(),
+                    });
+                } else if let Some(metres) = h_ {
+                    self.issue(
+                        "hoehenangabe",
+                        format!("the height {metres} without the point it holds for"),
+                    );
+                }
+                if min.or(max).or(exact).is_some() {
+                    out.ranges.push(HeightRange {
                         from: min.or(exact),
-                        to: max.or(h_).or(exact),
+                        to: max.or(exact),
                         datum,
                         datum_text,
                     });
@@ -610,7 +801,7 @@ impl Reading<'_> {
                 (exact, Exact),
             ] {
                 if let Some(metres) = metres {
-                    heights.push(Height {
+                    out.limits.push(Height {
                         bound,
                         metres,
                         point: point.clone(),
@@ -621,28 +812,42 @@ impl Reading<'_> {
                 }
             }
         }
-        (heights, ranges)
+        out
     }
 
-    /// A height may be negative, unlike every other measure.
-    fn value_of_height(&mut self, e: &Element) -> Option<f64> {
-        let t = e.text();
-        if let Some(abs) = t.strip_prefix('-') {
-            let mut positive = e.clone();
-            positive.content = vec![crate::xml::Content::Text(abs.to_owned())];
-            return self.value(&positive, Some(Unit::Metre), false).map(|v| -v);
-        }
-        self.value(e, Some(Unit::Metre), false)
-    }
-
-    fn roof(&mut self, e: &Element) -> Roof {
-        Roof {
+    /// A roof, and the names of its properties that are not read.
+    fn roof(&mut self, e: &Element) -> (Roof, Vec<String>) {
+        let heights = self.heights(e, HeightsOf::Roof);
+        let mut names = heights.uninterpreted;
+        names.extend(unread(e, "", |n| {
+            HANDLED_OF_ROOF.contains(&n) || within(PITCH)(n).is_some()
+        }));
+        let roof = Roof {
             shapes: self.codes(e, "dachform", List::RoofShape),
             excluded: self.codes(e, "ausschlussDachform", List::RoofShape),
-            pitch: self.limits(e, PITCH),
-            heights: self.heights(e).0,
-        }
+            pitch: self.limits(e, within(PITCH)),
+            heights: heights.limits,
+        };
+        let names = names.into_iter().map(|n| format!("dachgestaltung/{n}"));
+        (roof, names.collect())
     }
+}
+
+/// What carries a height: it decides what one without a point means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeightsOf {
+    /// The height itself is the content.
+    Place,
+    Roof,
+    Feature,
+}
+
+#[derive(Default)]
+struct Heights {
+    limits: Vec<Height>,
+    ranges: Vec<HeightRange>,
+    spots: Vec<SpotHeight>,
+    uninterpreted: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -809,16 +1014,24 @@ impl List {
     }
 }
 
-fn local_ids(f: &Feature, property: &str) -> Vec<String> {
-    f.references(property).map(str::to_owned).collect()
-}
-
 fn external(e: &Element) -> ExternalReference {
     ExternalReference {
         name: text_of(e, "referenzName"),
         url: text_of(e, "referenzURL"),
         kind: text_of(e, "typ"),
     }
+}
+
+fn baunvo(f: &Feature) -> Option<LegalBasis> {
+    let (name, date) = match f
+        .element
+        .child("versionBauNVO")
+        .and_then(|p| p.children().next())
+    {
+        Some(b) => (text_of(b, "name"), text_of(b, "datum")),
+        None => (f.text("versionBauNVOText"), f.text("versionBauNVODatum")),
+    };
+    (name.is_some() || date.is_some()).then_some(LegalBasis { name, date })
 }
 
 /// The legal character of a feature. Before 6.0 every family of plans had a
@@ -851,6 +1064,16 @@ impl Document {
             .collect()
     }
 
+    /// The sections of a plan, whichever side states that they belong
+    /// together.
+    fn sections<'a>(&'a self, plan: &'a Feature) -> impl Iterator<Item = &'a Feature> {
+        self.features.iter().filter(move |s| {
+            s.class() == "BP_Bereich"
+                && (plan.references("bereich").any(|r| Some(r) == s.id())
+                    || s.references("gehoertZuPlan").any(|r| Some(r) == plan.id()))
+        })
+    }
+
     fn plan(&self, f: &Feature) -> Plan {
         let e = &f.element;
         let mut issues = Vec::new();
@@ -858,25 +1081,39 @@ impl Document {
             version: self.version,
             issues: &mut issues,
         };
+        let sections: Vec<&Feature> = self.sections(f).collect();
         let linked = |names: &[&str]| -> Vec<LinkedPlan> {
-            e.children()
-                .filter(|p| names.contains(&p.name.local.as_str()))
-                .filter_map(|p| p.children().next())
-                .map(|l| LinkedPlan {
+            std::iter::once(f)
+                .chain(sections.iter().copied())
+                .flat_map(|of| of.element.children().map(move |p| (of, p)))
+                .filter(|(_, p)| names.contains(&p.name.local.as_str()))
+                .filter_map(|(of, p)| Some((of, p.children().next()?)))
+                .map(|(of, l)| LinkedPlan {
                     name: text_of(l, "planName"),
                     number: text_of(l, "nummer"),
                     change: text_of(l, "aenderungsArt")
                         .or_else(|| text_of(l, "rechtscharakter"))
                         .map(|c| List::Change.code(c, self.version)),
+                    section: of.id().filter(|_| !std::ptr::eq(of, f)).map(str::to_owned),
                 })
                 .collect()
         };
-        let baunvo = match e.child("versionBauNVO").and_then(|p| p.children().next()) {
-            Some(b) => Some((text_of(b, "name"), text_of(b, "datum"))),
-            None => Some((f.text("versionBauNVOText"), f.text("versionBauNVODatum"))),
+        let mut editions: Vec<LegalBasis> = std::iter::once(f)
+            .chain(sections.iter().copied())
+            .filter_map(baunvo)
+            .collect();
+        editions.dedup();
+        if editions.len() > 1 {
+            r.issue(
+                "versionBauNVO",
+                "the plan and its sections name different editions".to_owned(),
+            );
         }
-        .filter(|(n, d)| n.is_some() || d.is_some())
-        .map(|(name, date)| LegalBasis { name, date });
+        // That of the plan itself is the first; sections that differ give none.
+        let baunvo = baunvo(f).or_else(|| (editions.len() == 1).then(|| editions.remove(0)));
+        let mut uninterpreted = unread(e, "", |n| HANDLED_OF_PLAN.contains(&n));
+        uninterpreted.sort_unstable();
+        uninterpreted.dedup();
         Plan {
             id: f.id().map(str::to_owned),
             // `name` exists in GML as well, for names of the element.
@@ -898,23 +1135,28 @@ impl Document {
             kinds: r.codes(e, "planArt", List::PlanKind),
             status: r.code(e, "rechtsstand", List::Status),
             adopted: f.text("satzungsbeschlussDatum"),
+            ordinance: f.text("rechtsverordnungsDatum"),
             in_force_since: f.text("inkrafttretensDatum"),
             ended: f.text("untergangsDatum"),
             baunvo,
-            reference_height: e.child("bezugshoehe").and_then(|h| r.value_of_height(h)),
+            reference_height: e
+                .child("bezugshoehe")
+                .and_then(|h| r.value(h, Some(Unit::Metre), Kind::Level)),
+            height_system: f.text("hoehenbezug"),
             changes: linked(&["aendert", "aendertPlan", "aendertPlanBereich"]),
             changed_by: linked(&[
                 "wurdeGeaendertVon",
                 "wurdeGeaendertVonPlan",
                 "wurdeGeaendertVonPlanBereich",
             ]),
-            sections: local_ids(f, "bereich"),
-            texts: local_ids(f, "texte"),
+            sections: r.local(e, "bereich"),
+            texts: r.local(e, "texte"),
             references: e
                 .named("externeReferenz")
                 .flat_map(Element::children)
                 .map(external)
                 .collect(),
+            uninterpreted,
             issues,
         }
     }
@@ -950,16 +1192,25 @@ impl Document {
             version: self.version,
             issues: &mut issues,
         };
-        let limits = r.limits(e, LIMITS);
-        let (heights, height_ranges) = r.heights(e);
+        let table = limits_of(f.class());
+        let limits = r.limits(e, &table);
+        let of = if f.class() == "BP_HoehenMass" {
+            HeightsOf::Place
+        } else {
+            HeightsOf::Feature
+        };
+        let heights = r.heights(e, of);
+        let mut uninterpreted = heights.uninterpreted;
         let mut roofs: Vec<Roof> = Vec::new();
         for d in e.named("dachgestaltung").flat_map(Element::children) {
-            roofs.push(r.roof(d));
+            let (roof, names) = r.roof(d);
+            roofs.push(roof);
+            uninterpreted.extend(names);
         }
         // 5.x also lets the area itself carry one roof.
         let own = Roof {
             shapes: r.codes(e, "dachform", List::RoofShape),
-            pitch: r.limits(e, PITCH),
+            pitch: r.limits(e, within(PITCH)),
             ..Roof::default()
         };
         if own != Roof::default() {
@@ -975,21 +1226,18 @@ impl Document {
             Some("unknown" | "other") | None => None,
             Some(_) => Some(false),
         });
-        let mut texts = local_ids(f, "refTextInhalt");
-        texts.extend(f.references("abweichungText").map(str::to_owned));
-        let mut uninterpreted: Vec<String> = e
-            .children()
-            .filter(|p| &*p.name.namespace != GML && !p.is_nil())
-            .map(|p| p.name.local.as_str())
-            .filter(|n| !HANDLED.contains(n) && !LIMITS.iter().chain(PITCH).any(|(l, ..)| l == n))
-            .map(str::to_owned)
-            .collect();
+        let mut texts = r.local(e, "refTextInhalt");
+        texts.extend(r.local(e, "abweichungText"));
+        let section = r.local(e, "gehoertZuBereich").into_iter().next();
+        uninterpreted.extend(unread(e, "", |n| {
+            HANDLED.contains(&n) || table(n).is_some() || within(PITCH)(n).is_some()
+        }));
         uninterpreted.sort_unstable();
         uninterpreted.dedup();
         Stipulations {
             id: f.id().map(str::to_owned),
             class: f.class().to_owned(),
-            section: f.references("gehoertZuBereich").next().map(str::to_owned),
+            section,
             legal_character,
             binding,
             level: r.integer(e, "ebene"),
@@ -999,12 +1247,14 @@ impl Document {
             construction: r.code(e, "bauweise", List::Construction),
             houses: r.code(e, "bebauungsArt", List::Houses),
             storeys,
-            height_ranges,
+            height_ranges: heights.ranges,
             limits,
-            heights,
+            heights: heights.limits,
+            spot_heights: heights.spots,
             roofs,
             texts,
-            text: f.text("text").or_else(|| f.text("aufschrift")),
+            text: f.text("text"),
+            inscription: f.text("aufschrift"),
             uninterpreted,
             issues,
         }
@@ -1014,24 +1264,45 @@ impl Document {
     /// with where the position lies in each. The plan and its sections are
     /// among them; coordinates are in the reference system of the document.
     ///
-    /// Features whose geometry cannot be read are returned as issues: they
-    /// might hold the position.
+    /// Features whose geometry cannot be read, or is in another reference
+    /// system than that of the document, are returned as issues: they might
+    /// hold the position. Where the document states no system, that of the
+    /// first area counts. A position or tolerance that is no number, or a
+    /// negative tolerance, is an issue and finds nothing.
     #[must_use]
     pub fn at(&self, x: f64, y: f64, tolerance: f64) -> (Vec<(&Feature, Location)>, Vec<Issue>) {
         let (mut found, mut issues) = (Vec::new(), Vec::new());
+        if !(x.is_finite() && y.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+            issues.push(Issue {
+                property: "position".to_owned(),
+                detail: format!("{x} {y} with the tolerance {tolerance} is no position"),
+            });
+            return (found, issues);
+        }
+        let mut system = self.srs();
         for f in &self.features {
+            let mut issue = |detail| {
+                issues.push(Issue {
+                    property: format!("geometry of {} {}", f.class(), f.id().unwrap_or_default()),
+                    detail,
+                });
+            };
             match self.geometry(f) {
                 Ok(Some(g)) if matches!(g.shape, crate::Shape::Areas(_)) => {
+                    if let Some(own) = &g.srs {
+                        let system = system.get_or_insert_with(|| own.clone());
+                        if !same_srs(own, system) {
+                            issue(format!("in {own}, not in {system}"));
+                            continue;
+                        }
+                    }
                     match g.locate(x, y, tolerance) {
                         Location::Outside => {}
                         l => found.push((f, l)),
                     }
                 }
                 Ok(_) => {}
-                Err(d) => issues.push(Issue {
-                    property: format!("geometry of {} {}", f.class(), f.id().unwrap_or_default()),
-                    detail: d,
-                }),
+                Err(d) => issue(d),
             }
         }
         (found, issues)

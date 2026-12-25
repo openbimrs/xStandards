@@ -4,13 +4,13 @@ build-backend = "flit_core.buildapi"
 
 [project]
 name = "xplanung"
-version = "0.1.0"
+version = "0.1.1"
 description = "XPlanung alias: re-exports openbim-xplanung."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 # Exact pin: the alias and the canonical package expose one API.
-dependencies = ["openbim-xplanung==0.1.0"]
+dependencies = ["openbim-xplanung==0.1.1"]
 keywords = ["xplanung", "egovernment", "openbim", "bim", "planning", "gml"]
 classifiers = ["License :: OSI Approved :: MIT License"]
 

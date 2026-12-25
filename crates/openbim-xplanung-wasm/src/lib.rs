@@ -16,7 +16,7 @@ export interface Stipulations {
   id: string | null; class: string; section: string | null;
   legal_character: Code | null; binding: boolean | null; conditional: boolean;
   land_use: Code | null; building_area: Code | null; construction: Code | null; houses: Code | null;
-  limits: Limit[]; heights: any[]; height_ranges: any[]; roofs: any[];
+  limits: Limit[]; heights: any[]; height_ranges: any[]; spot_heights: any[]; roofs: any[];
   texts: string[]; uninterpreted: string[]; issues: Issue[];
   [field: string]: any;
 }
@@ -26,7 +26,7 @@ export interface RulesAt {
 }
 export interface Plan {
   id: string | null; name: string | null; number: string | null; status: Code | null;
-  in_force_since: string | null; baunvo: { name: string | null; date: string | null } | null;
+  in_force_since: string | null; changed_by: any[]; uninterpreted: string[]; issues: Issue[]; baunvo: { name: string | null; date: string | null } | null;
   [field: string]: any;
 }
 export interface Text { id: string | null; key: string | null; text: string | null; [field: string]: any }
@@ -143,21 +143,30 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// Throws where there is no such feature or its geometry cannot be read.
+    /// Throws where there is no such feature, its geometry cannot be read, or
+    /// the deviation is no positive number.
     #[wasm_bindgen(unchecked_return_type = "FlatGeometry | null")]
     pub fn geometry(&self, id: &str, deviation: Option<f64>) -> Result<JsValue, JsError> {
         let g = self.0.geometry(self.feature(id)?).map_err(invalid)?;
-        plain(&g.map(|g| g.flat(deviation.unwrap_or(0.01))))
+        let g = g.map(|g| g.flat(deviation.unwrap_or(0.01)));
+        plain(&g.transpose().map_err(invalid)?)
     }
 
     /// What holds at a position, with a tolerance of 0.002 unless given.
     ///
     /// # Errors
     ///
-    /// Throws where the result cannot be handed over.
+    /// Throws for what is no position or tolerance.
     #[wasm_bindgen(unchecked_return_type = "RulesAt")]
     pub fn at(&self, x: f64, y: f64, tolerance: Option<f64>) -> Result<JsValue, JsError> {
-        plain(&self.0.rules_at(x, y, tolerance.unwrap_or(0.002)))
+        let tolerance = tolerance.unwrap_or(0.002);
+        // What JavaScript cannot turn into a number arrives as NaN.
+        if !(x.is_finite() && y.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+            return Err(JsError::new(&format!(
+                "no position: {x} {y} with the tolerance {tolerance}"
+            )));
+        }
+        plain(&self.0.rules_at(x, y, tolerance))
     }
 }
 

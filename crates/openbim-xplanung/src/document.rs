@@ -115,7 +115,7 @@ impl Feature {
     }
 
     /// The identifiers of the features a property refers to within the
-    /// document.
+    /// document. References to anywhere else are in [`Document::dangling`].
     pub fn references<'a>(&'a self, property: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.element
             .named(property)
@@ -129,6 +129,24 @@ impl Feature {
             .filter(|p| &*p.name.namespace != GML)
             .filter_map(|p| p.children().next())
             .find(|g| &*g.name.namespace == GML)
+    }
+
+    /// A property that should hold a geometry and does not.
+    fn unread_geometry(&self) -> Option<String> {
+        let p = self.element.children().find(|p| {
+            matches!(
+                p.name.local.as_str(),
+                "position" | "geltungsbereich" | "raeumlicherGeltungsbereich"
+            ) && !p.is_nil()
+        })?;
+        Some(match (p.href(), p.children().next()) {
+            (Some(to), _) => format!("{} refers to {to:?}", p.name.local),
+            (None, Some(g)) => format!(
+                "{} holds {} of the namespace {:?}",
+                p.name.local, g.name.local, g.name.namespace
+            ),
+            (None, None) => format!("{} is empty", p.name.local),
+        })
     }
 }
 
@@ -150,6 +168,48 @@ fn feature(element: Element, namespace: &mut Option<String>) -> Result<Feature, 
         }
     }
     Ok(Feature { element })
+}
+
+/// Refuses an answer that a service cut off: rules would be missing from it.
+fn complete(collection: &Element) -> Result<(), Error> {
+    if collection.child("truncatedResponse").is_some() {
+        return Err(Error::Incomplete {
+            detail: "a truncated response".to_owned(),
+        });
+    }
+    let count = |name| {
+        collection
+            .attribute("", name)
+            .and_then(|n| n.trim().parse::<u64>().ok())
+    };
+    match (count("numberMatched"), count("numberReturned")) {
+        (Some(all), Some(some)) if some < all => Err(Error::Incomplete {
+            detail: format!("{some} of {all} features"),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Drops features that are there twice, as services return what others refer
+/// to; refuses two that differ.
+fn once(features: &mut Vec<Feature>) -> Result<(), Error> {
+    let mut first = std::collections::BTreeMap::new();
+    let mut again = std::collections::BTreeSet::new();
+    for (i, f) in features.iter().enumerate() {
+        let Some(id) = f.id() else { continue };
+        match first.get(id) {
+            None => {
+                first.insert(id, i);
+            }
+            Some(&j) if features[j] == *f => {
+                again.insert(i);
+            }
+            Some(_) => return Err(Error::RepeatedId { id: id.to_owned() }),
+        }
+    }
+    let mut i = 0..;
+    features.retain(|_| !i.next().is_some_and(|i| again.contains(&i)));
+    Ok(())
 }
 
 /// Sorts the content of a collection into features and what stands before
@@ -177,6 +237,7 @@ fn collect(
                     };
                     // A service may nest a collection per queried class.
                     if f.name.is(WFS, "FeatureCollection") {
+                        complete(&f)?;
                         collect(f.content, own, namespace, &mut Vec::new(), features)?;
                         continue;
                     }
@@ -232,6 +293,9 @@ impl Document {
                 name: root.name.local,
             });
         }
+        if !own {
+            complete(&root)?;
+        }
         let mut namespace = own.then(|| root.name.namespace.to_string());
         let (mut header, mut features) = (Vec::new(), Vec::new());
         collect(
@@ -241,6 +305,7 @@ impl Document {
             &mut header,
             &mut features,
         )?;
+        once(&mut features)?;
         // A service with nothing to return names no version.
         let namespace = namespace.ok_or(Error::NotXPlanGml {
             namespace: WFS.to_owned(),
@@ -305,10 +370,11 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// Says what is malformed, or outside the GML profile of XPlanGML.
+    /// Says what is malformed, outside the GML profile of XPlanGML, or not
+    /// in the feature itself.
     pub fn geometry(&self, feature: &Feature) -> Result<Option<Geometry>, String> {
         let Some(e) = feature.geometry_element() else {
-            return Ok(None);
+            return feature.unread_geometry().map_or(Ok(None), Err);
         };
         let mut g = Geometry::from_element(e)?;
         if g.srs.is_none() {
@@ -317,8 +383,9 @@ impl Document {
         Ok(Some(g))
     }
 
-    /// References to features that the document does not contain, as
-    /// (`gml:id` of the referring feature, property, reference).
+    /// References to what the document does not contain, as (`gml:id` of the
+    /// referring feature, property, reference). The reference is a `gml:id`,
+    /// or the whole address where it points out of the document.
     #[must_use]
     pub fn dangling(&self) -> Vec<(String, String, String)> {
         let ids: std::collections::BTreeSet<&str> =
@@ -326,8 +393,9 @@ impl Document {
         let mut out = Vec::new();
         for f in &self.features {
             for p in f.element.children() {
-                if let Some(r) = p.attribute(XLINK, "href").and_then(|h| h.strip_prefix('#'))
-                    && !ids.contains(r)
+                if let Some(h) = p.attribute(XLINK, "href")
+                    && let r = h.strip_prefix('#').unwrap_or(h)
+                    && !(h.starts_with('#') && ids.contains(r))
                 {
                     out.push((
                         f.id().unwrap_or_default().to_owned(),

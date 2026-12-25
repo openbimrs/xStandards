@@ -12,6 +12,18 @@
 //! - [`Document::plans`], [`Document::texts`], [`Document::stipulations`]
 //!   and [`Document::rules_at`]: typed views of a zoning plan (Bebauungsplan).
 //!
+//! # What to know when relying on the values
+//!
+//! - [`Stipulations::binding`] says whether a value is a stipulation or only a
+//!   note. Codes that changed their number between versions are told apart.
+//! - `issues` lists what could not be read and `uninterpreted` the properties
+//!   no field covers. Neither is dropped silently: check both.
+//! - Values are not merged. A building area and the area inside its building
+//!   lines can both set one; both are returned.
+//! - [`Plan::changed_by`] names later plans that change this one. They are
+//!   other files.
+//! - The texts of a plan are returned as words. They can limit or lift a value.
+//!
 //! It does not validate: whether a document satisfies the schema and the
 //! conformity conditions is for the validator of the XLeitstelle to say.
 //!
@@ -50,7 +62,7 @@ pub mod xml;
 
 pub use bplan::{
     Bound, Code, ExternalReference, Height, HeightRange, Issue, LegalBasis, Limit, LinkedPlan,
-    Municipality, Plan, Quantity, Roof, RuleAt, RulesAt, Stipulations, Text, Unit,
+    Municipality, Plan, Quantity, Roof, RuleAt, RulesAt, SpotHeight, Stipulations, Text, Unit,
 };
 pub use document::{Document, Feature, Version};
 pub use error::Error;

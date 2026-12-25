@@ -34,15 +34,19 @@ pub struct Limits {
     pub depth: usize,
     /// Number of elements.
     pub elements: usize,
+    /// Number of attributes of one element, and of namespace prefixes in
+    /// scope.
+    pub attributes: usize,
 }
 
 impl Default for Limits {
-    /// 256 MiB, 64 levels, 5 million elements.
+    /// 256 MiB, 64 levels, 5 million elements, 256 attributes each.
     fn default() -> Self {
         Self {
             bytes: 256 << 20,
             depth: 64,
             elements: 5_000_000,
+            attributes: 256,
         }
     }
 }
@@ -68,6 +72,13 @@ impl Limits {
     #[must_use]
     pub fn with_elements(self, elements: usize) -> Self {
         Self { elements, ..self }
+    }
+
+    /// These limits with another bound on attributes and prefixes. Reading
+    /// takes time with the square of it.
+    #[must_use]
+    pub fn with_attributes(self, attributes: usize) -> Self {
+        Self { attributes, ..self }
     }
 }
 
@@ -347,7 +358,18 @@ pub(crate) fn parse(bytes: &[u8], limits: Limits) -> Result<Element, Error> {
                 if stack.is_empty() && root.is_some() {
                     return Err(fail("a second root element".to_owned()));
                 }
+                let too_many = || Error::LimitExceeded {
+                    limit: "number of attributes",
+                    allowed: limits.attributes,
+                };
+                // Counted first: looking for repeated ones compares them all.
+                if e.attributes().with_checks(false).count() > limits.attributes {
+                    return Err(too_many());
+                }
                 stack.push(open(&mut scope, e, version).map_err(fail)?);
+                if scope.bindings.len() > limits.attributes {
+                    return Err(too_many());
+                }
                 if matches!(event, Event::Empty(_)) {
                     finish(&mut stack, &mut scope, &mut root);
                 }
@@ -632,6 +654,20 @@ mod tests {
             parse(b"<a><b/><b/></a>", l.with_elements(2)),
             Err(Error::LimitExceeded { .. })
         ));
+        for name in ["a", "xmlns:a"] {
+            use std::fmt::Write as _;
+            let mut many = "<a".to_owned();
+            for i in 0..100_000 {
+                write!(many, " {name}{i}='u'").unwrap();
+            }
+            assert!(matches!(
+                read(&(many + "/>")),
+                Err(Error::LimitExceeded {
+                    limit: "number of attributes",
+                    ..
+                })
+            ));
+        }
         assert_eq!(l.with_depth(usize::MAX).depth, 1000);
     }
 

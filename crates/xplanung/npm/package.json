@@ -1,7 +1,7 @@
 {
   "name": "xplanung",
   "description": "XPlanung alias: re-exports @openbim/xplanung.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -18,7 +18,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@openbim/xplanung": "0.1.0"
+    "@openbim/xplanung": "0.1.1"
   },
   "engines": {
     "node": ">=18"

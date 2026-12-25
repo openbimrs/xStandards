@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "openbim-xplanung"
-version = "0.1.0"
+version = "0.1.1"
 description = "Exchange standard for spatial and land-use plans (XPlanGML) -- Python bindings for the openbim-xplanung Rust crate."
 readme = "README.md"
 license = { text = "MIT" }

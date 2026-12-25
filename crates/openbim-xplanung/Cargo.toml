@@ -1,6 +1,6 @@
 [package]
 name = "openbim-xplanung"
-version = "0.1.0"
+version = "0.1.1"
 description = "XPlanung for Rust: exchange standard for spatial and land-use plans (XPlanGML)"
 edition.workspace = true
 rust-version.workspace = true

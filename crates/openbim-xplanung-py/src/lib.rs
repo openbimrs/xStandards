@@ -90,7 +90,9 @@ impl Document {
 
     /// The geometry of a feature in the form of a GeoJSON geometry, in the
     /// reference system of the plan; None if it has none. Arcs become lines
-    /// that leave them by no more than `deviation`.
+    /// that leave them by no more than `deviation`. Raises ValueError for a
+    /// geometry that cannot be read and for a deviation that is no positive
+    /// number.
     #[pyo3(signature = (id, deviation = 0.01))]
     fn geometry<'py>(
         &self,
@@ -99,10 +101,12 @@ impl Document {
         deviation: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let g = self.0.geometry(self.feature(id)?).map_err(invalid)?;
-        plain(py, &g.map(|g| g.flat(deviation)))
+        let g = g.map(|g| g.flat(deviation)).transpose().map_err(invalid)?;
+        plain(py, &g)
     }
 
     /// What holds at a position: {"features": [...], "issues": [...]}.
+    /// Raises ValueError for what is no position or tolerance.
     #[pyo3(signature = (x, y, tolerance = 0.002))]
     fn at<'py>(
         &self,
@@ -111,10 +115,15 @@ impl Document {
         y: f64,
         tolerance: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if !(x.is_finite() && y.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+            return Err(invalid(format!(
+                "no position: {x} {y} with the tolerance {tolerance}"
+            )));
+        }
         plain(py, &self.0.rules_at(x, y, tolerance))
     }
 
-    /// References to features the document does not hold, as
+    /// References to what the document does not hold, as
     /// (from, property, to).
     fn dangling(&self) -> Vec<(String, String, String)> {
         self.0.dangling()

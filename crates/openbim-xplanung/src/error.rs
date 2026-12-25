@@ -36,6 +36,16 @@ pub enum Error {
         /// The other one.
         other: String,
     },
+    /// A service says that it left features out of its answer.
+    Incomplete {
+        /// How it says so.
+        detail: String,
+    },
+    /// Two different features with one `gml:id`.
+    RepeatedId {
+        /// The identifier.
+        id: String,
+    },
     /// A bound of [`Limits`](crate::Limits) was exceeded.
     LimitExceeded {
         /// Which bound.
@@ -66,6 +76,10 @@ impl fmt::Display for Error {
             Self::MixedVersions { first, other } => {
                 write!(f, "features of two XPlanGML versions: {first} and {other}")
             }
+            Self::Incomplete { detail } => {
+                write!(f, "the service did not return everything: {detail}")
+            }
+            Self::RepeatedId { id } => write!(f, "two features with the gml:id {id:?}"),
             Self::LimitExceeded { limit, allowed } => {
                 write!(f, "document exceeds the {limit} limit ({allowed})")
             }

@@ -56,6 +56,13 @@ class Reading(unittest.TestCase):
             Document.read(PLAN, max_bytes=10)
         with self.assertRaises(KeyError):
             self.document.stipulations("nowhere")
+        nan = float("nan")
+        for bad in ((nan, 10), (10, float("inf")), (10, 10, nan), (10, 10, -1)):
+            with self.assertRaises(ValueError):
+                self.document.at(*bad)
+        for bad in (nan, 0, -1):
+            with self.assertRaises(ValueError):
+                self.document.geometry("a", bad)
 
 
 if __name__ == "__main__":
