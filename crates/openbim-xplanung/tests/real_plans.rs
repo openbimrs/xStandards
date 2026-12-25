@@ -1,4 +1,4 @@
-//! Runs over real plans in `references/xplanung/plans/`, which are not part
+//! Runs over published plans in `references/xplanung/plans/`, which are not part
 //! of the repository; without them there is nothing to do. What was written
 //! is left in the target directory for `scripts/validate-xplanung.py`, which
 //! checks it against the official schemas.
@@ -8,7 +8,7 @@ use std::path::Path;
 use openbim_xplanung::Document;
 
 #[test]
-fn real_plans_are_read_completely_and_written_back() {
+fn published_plans_are_read_completely_and_written_back() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../references/xplanung/plans");
     let Ok(files) = std::fs::read_dir(&root) else {
         return;
