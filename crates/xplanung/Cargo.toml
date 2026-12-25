@@ -1,6 +1,6 @@
 [package]
 name = "xplanung"
-version = "0.1.0"
+version = "0.1.1"
 description = "XPlanung alias: re-exports openbim-xplanung."
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ include = ["src/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 [dependencies]
 # Exact pin prevents the alias and canonical package from exposing different
 # versions of the same API in one dependency graph.
-openbim-xplanung = { path = "../openbim-xplanung", version = "=0.1.0" }
+openbim-xplanung = { path = "../openbim-xplanung", version = "=0.1.1" }
 
 [lints]
 workspace = true

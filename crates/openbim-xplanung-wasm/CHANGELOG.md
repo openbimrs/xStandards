@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
+### Added
+
+- `Document`: read, write, and the views of zoning plans as objects (#4, #5).
+
+## [0.1.0] - 2026-10-16
+
 ### Added
 
 - Initial scaffold.
